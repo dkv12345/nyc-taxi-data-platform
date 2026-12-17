@@ -1,0 +1,62 @@
+name: CI Quality & Security Gate
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+      - "feat/**"
+
+jobs:
+  quality-gate:
+    name: Credential Scan & Config YAML Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Block forbidden credentials and raw CSV files
+        run: |
+          echo "Scanning tracked Git files for forbidden patterns..."
+          FORBIDDEN_FILES=$(git ls-files | grep -E '(^|/)\.env($|\.)|\.csv$|\.pem$|\.key$|(^|/)profiles\.yml$' | grep -vE '(^|/)\.env\.example$|(^|/)profiles\.yml\.example$' || true)
+          if [ -n "$FORBIDDEN_FILES" ]; then
+            echo "::error::Forbidden credential or raw data files detected in repository:"
+            echo "$FORBIDDEN_FILES"
+            exit 1
+          fi
+          echo "Security check passed: no forbidden files tracked."
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install PyYAML
+        run: python -m pip install --upgrade pip pyyaml
+
+      - name: Validate YAML syntax in configs/
+        run: |
+          python - << 'EOF'
+          import pathlib
+          import sys
+          import yaml
+
+          config_dir = pathlib.Path("configs")
+          yaml_files = sorted(list(config_dir.rglob("*.yaml")) + list(config_dir.rglob("*.yml")))
+          if not yaml_files:
+              print("ERROR: No YAML files found in configs/", file=sys.stderr)
+              sys.exit(1)
+
+          for path in yaml_files:
+              with path.open("r", encoding="utf-8") as fh:
+                  data = yaml.safe_load(fh)
+              if data is None:
+                  print(f"ERROR: {path} parsed as empty document", file=sys.stderr)
+                  sys.exit(1)
+              print(f"Validated YAML: {path}")
+
+          print(f"All {len(yaml_files)} configuration YAML files are valid.")
+          EOF

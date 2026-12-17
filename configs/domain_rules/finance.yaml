@@ -1,0 +1,24 @@
+# ==============================================================================
+# Domain Data Quality Rules - Finance Domain
+# ==============================================================================
+# Phase 3 Placeholder Specification:
+#   - Domain-specific assertions for revenue reconciliation, fare component
+#     additivity (fare_amount + extras + taxes + tips + tolls + congestion/airport fees),
+#     payment_type classification, and refund/dispute handling.
+#   - Aligned with DEC-01..DEC-10 and validation gates TR-007, TR-008, TR-009.
+# ==============================================================================
+version: "1.0.0"
+domain: "finance"
+layer: "gold"
+references:
+  decisions:
+    - "DEC-07"
+    - "DEC-08"
+    - "DEC-10"
+  technical_requirements:
+    - "TR-007"
+    - "TR-008"
+    - "TR-009"
+
+# Placeholder rule list to be populated in Phase 3
+rules: []

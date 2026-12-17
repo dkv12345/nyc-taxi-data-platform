@@ -1,0 +1,37 @@
+# ==============================================================================
+# Core Data Quality Rules (Raw -> Silver Gatekeeper)
+# ==============================================================================
+# Phase 3 Placeholder Specification:
+#   - Implements foundational schema, nullability, temporal, geospatial, and
+#     monetary integrity checks derived from architectural decisions DEC-01..DEC-10.
+#   - Aligned with technical validation requirements TR-007 (Clean Data Validation),
+#     TR-008 (Quarantine Routing & Reason Tagging), and TR-009 (Reconciliation Audit).
+#
+# Decision Traceability Matrix (to be populated in Phase 3):
+#   - DEC-01..DEC-03: Primary grain, mandatory identifiers, timestamp bounds
+#   - DEC-04..DEC-06: Trip distance, duration, and speed sanity thresholds
+#   - DEC-07..DEC-08: Fare, surcharge, tip, toll, and total_amount rules
+#   - DEC-09..DEC-10: Valid TLC LocationIDs & standardized quarantine error codes
+# ==============================================================================
+version: "1.0.0"
+layer: "silver"
+rule_set: "core_dq_rules"
+references:
+  decisions:
+    - "DEC-01"
+    - "DEC-02"
+    - "DEC-03"
+    - "DEC-04"
+    - "DEC-05"
+    - "DEC-06"
+    - "DEC-07"
+    - "DEC-08"
+    - "DEC-09"
+    - "DEC-10"
+  technical_requirements:
+    - "TR-007"
+    - "TR-008"
+    - "TR-009"
+
+# Placeholder rule list to be populated in Phase 3 (feat/dq-glue-etl)
+rules: []

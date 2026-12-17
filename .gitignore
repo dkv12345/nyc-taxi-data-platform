@@ -1,0 +1,48 @@
+# ==============================================================================
+# NYC Taxi Data Platform - Git Ignore Rules
+# ==============================================================================
+
+# 1. Credentials, Secrets & Raw Local Data (STRICTLY BLOCKED)
+*.csv
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+profiles.yml
+!profiles.yml.example
+
+# 2. Python / PySpark / Glue Local Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+.coverage
+htmlcov/
+
+# 3. dbt Artifacts
+dbt_project/target/
+dbt_project/dbt_packages/
+dbt_project/logs/
+
+# 4. Apache Airflow Local Artifacts
+airflow/logs/
+airflow/airflow.db
+airflow/airflow.cfg
+airflow/webserver_config.py
+
+# 5. OS & IDE Artifacts
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
