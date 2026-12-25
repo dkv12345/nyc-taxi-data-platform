@@ -82,11 +82,19 @@ with DAG(
     preflight = BashOperator(
         task_id="preflight_hist_2025_05_retired",
         bash_command=(
-            "dbt test "
+            "log_dir=/tmp/phase3-may-preflight-{{ ts_nodash }}; "
+            "mkdir -p \"$log_dir\"; "
+            "dbt --debug --log-path \"$log_dir\" test "
             "--project-dir /opt/airflow/dbt_project "
             "--profiles-dir /opt/airflow/dbt_project "
             "--target dev --threads 1 "
-            "--select phase3_daily_may_superseded_batch_absent"
+            "--select phase3_daily_may_superseded_batch_absent; "
+            "rc=$?; "
+            "if [ \"$rc\" -ne 0 ]; then "
+            "echo 'dbt preflight failed; recent dbt log follows'; "
+            "tail -n 120 \"$log_dir/dbt.log\"; "
+            "fi; "
+            "exit \"$rc\""
         ),
         execution_timeout=timedelta(minutes=30),
     )
