@@ -18,6 +18,7 @@ from airflow.models.param import Param
 from airflow.operators.python import PythonOperator
 
 from phase3_batch_runner import (
+    DBT_LOG_PATH,
     DBT_PROJECT,
     M1_SCRIPT,
     M2_SCRIPT,
@@ -94,6 +95,10 @@ def _prepared() -> dict[str, Any]:
 
 def _dbt_common() -> list[str]:
     return dbt_common_arguments(_prepared()["vars_yaml"])
+
+
+def _dbt_invocation(subcommand: str) -> list[str]:
+    return [dbt_command(), "--log-path", str(DBT_LOG_PATH), subcommand, *_dbt_common()]
 
 
 def _safe_run_folder(run_id: str) -> str:
@@ -252,7 +257,7 @@ def validate_m1_and_resolve_checksums(**_: Any) -> dict[str, Any]:
 def build_dq_and_publish_gate(**_: Any) -> None:
     values = _metadata()
     run_command(
-        [dbt_command(), "run", *_dbt_common(), "--select", "int_trips_dq", "int_publish_gate"],
+        [*_dbt_invocation("run"), "--select", "int_trips_dq", "int_publish_gate"],
         "dq_and_gate_build",
         values["batch_id"],
         values["airflow_run_id"],
@@ -262,7 +267,7 @@ def build_dq_and_publish_gate(**_: Any) -> None:
 def test_publish_gate(**_: Any) -> None:
     values = _metadata()
     run_command(
-        [dbt_command(), "test", *_dbt_common(), "--select", "int_publish_gate_no_block"],
+        [*_dbt_invocation("test"), "--select", "int_publish_gate_no_block"],
         "publish_gate_test",
         values["batch_id"],
         values["airflow_run_id"],
@@ -272,7 +277,7 @@ def test_publish_gate(**_: Any) -> None:
 def build_silver_models(**_: Any) -> dict[str, str]:
     values = _metadata()
     run_command(
-        [dbt_command(), "run", *_dbt_common(), "--select", "silver_trips", "silver_trips_quarantine"],
+        [*_dbt_invocation("run"), "--select", "silver_trips", "silver_trips_quarantine"],
         "silver_build",
         values["batch_id"],
         values["airflow_run_id"],
@@ -289,9 +294,7 @@ def run_dbt_test_group(group_name: str, selectors: list[str]) -> dict[str, str]:
     values = _metadata()
     run_command(
         [
-            dbt_command(),
-            "test",
-            *_dbt_common(),
+            *_dbt_invocation("test"),
             "--select",
             *selectors,
             "--exclude",

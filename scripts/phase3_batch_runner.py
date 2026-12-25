@@ -22,6 +22,7 @@ except ModuleNotFoundError:
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DBT_PROJECT = REPO_ROOT / "dbt_project"
+DBT_LOG_PATH = Path(os.environ.get("DBT_LOG_PATH", "/tmp/phase3-dbt-logs"))
 M1_SCRIPT = REPO_ROOT / "scripts" / "m1_inventory.py"
 M2_SCRIPT = REPO_ROOT / "scripts" / "m2_publish.py"
 M2_FAILURE_RE = re.compile(r"^[a-z0-9_]{1,128}$")
@@ -92,6 +93,15 @@ def run_command(args: list[str], stage: str, batch_id: str, airflow_run_id: str)
         flush=True,
     )
     if exit_code != 0:
+        if args and Path(args[0]).name == "dbt":
+            dbt_log = DBT_LOG_PATH / "dbt.log"
+            if dbt_log.is_file():
+                recent_lines = dbt_log.read_text(encoding="utf-8", errors="replace").splitlines()[-160:]
+                print(
+                    f"Recent dbt log output from {dbt_log}:\n" + "\n".join(recent_lines),
+                    file=sys.stderr,
+                    flush=True,
+                )
         raise RuntimeError(f"{stage} failed with exit code {exit_code}")
 
 
