@@ -1,0 +1,21 @@
+version: 2
+
+models:
+  - name: bronze_taxi_zones
+    columns:
+      - name: location_id
+        data_tests:
+          - not_null
+          - unique
+      - name: source_file
+        data_tests:
+          - not_null
+
+  - name: bronze_yellow_trips
+    columns:
+      - name: source_file
+        data_tests:
+          - not_null
+      - name: source_file_month
+        data_tests:
+          - not_null

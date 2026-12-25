@@ -1,24 +1,35 @@
-# ==============================================================================
-# Domain Data Quality Rules - Performance Domain
-# ==============================================================================
-# Phase 3 Placeholder Specification:
-#   - Domain-specific assertions for trip duration bounds, average travel speed
-#     thresholds, peak-hour SLA metrics, and fleet efficiency KPIs.
-#   - Aligned with DEC-01..DEC-10 and validation gates TR-007, TR-008, TR-009.
-# ==============================================================================
-version: "1.0.0"
+version: "1.1.0"
 domain: "performance"
-layer: "gold"
+layer: "silver"
 references:
   decisions:
-    - "DEC-03"
     - "DEC-05"
     - "DEC-06"
-    - "DEC-10"
   technical_requirements:
-    - "TR-007"
-    - "TR-008"
     - "TR-009"
 
-# Placeholder rule list to be populated in Phase 3
-rules: []
+units:
+  distance_source: "mile"
+  distance_derived: "km"
+  duration: "minute"
+  speed: "km/hour"
+  miles_to_kilometers: 1.609344
+
+flags:
+  - name: "is_distance_outlier"
+    condition: "trip_distance_km > 160"
+    disposition: "retain in Silver; exclude from performance KPIs"
+  - name: "is_duration_outlier"
+    condition: "trip_duration_min > 1440"
+    disposition: "retain in Silver; exclude from performance KPIs"
+  - name: "is_speed_outlier"
+    condition: "trip_speed_kmh > 160"
+    disposition: "retain in Silver; exclude from performance KPIs"
+  - name: "is_performance_eligible"
+    condition: "CORE_CLEAN and none of the three outlier flags"
+
+implementation:
+  model: "int_trips_dq"
+  threshold_comparison: "strictly greater than"
+  null_measurement_policy: "keep NULL; do not flag as an outlier"
+  rule_version: "TR009_PERFORMANCE_V1.1"

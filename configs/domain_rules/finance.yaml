@@ -1,24 +1,42 @@
-# ==============================================================================
-# Domain Data Quality Rules - Finance Domain
-# ==============================================================================
-# Phase 3 Placeholder Specification:
-#   - Domain-specific assertions for revenue reconciliation, fare component
-#     additivity (fare_amount + extras + taxes + tips + tolls + congestion/airport fees),
-#     payment_type classification, and refund/dispute handling.
-#   - Aligned with DEC-01..DEC-10 and validation gates TR-007, TR-008, TR-009.
-# ==============================================================================
-version: "1.0.0"
+version: "1.1.0"
 domain: "finance"
-layer: "gold"
+layer: "silver"
 references:
   decisions:
+    - "DEC-03"
     - "DEC-07"
-    - "DEC-08"
-    - "DEC-10"
   technical_requirements:
-    - "TR-007"
     - "TR-008"
-    - "TR-009"
 
-# Placeholder rule list to be populated in Phase 3
-rules: []
+principles:
+  null_or_negative_amounts: "retain the source value; do not quarantine only for financial anomalies"
+  null_amounts: "never coalesce to zero for business eligibility"
+  currency: "USD"
+
+eligibility_flags:
+  - name: "is_fare_eligible"
+    condition:
+      - "dq_status = CORE_CLEAN"
+      - "payment_type IN (0, 1, 2)"
+      - "fare_amount IS NOT NULL AND fare_amount >= 0"
+  - name: "is_revenue_eligible"
+    condition:
+      - "is_fare_eligible"
+      - "total_amount IS NOT NULL AND total_amount >= 0"
+  - name: "is_tip_eligible"
+    condition:
+      - "is_revenue_eligible"
+      - "tip_amount IS NOT NULL AND tip_amount >= 0"
+  - name: "is_card_tip_eligible"
+    condition:
+      - "is_tip_eligible"
+      - "payment_type = 1"
+  - name: "has_negative_amount"
+    condition:
+      - "any fare, extra, tax, tip, toll, surcharge, fee, or total amount < 0"
+    disposition: "flag_only"
+
+implementation:
+  model: "int_trips_dq"
+  source_amounts_remain_unrounded: true
+  component_sum_reconciliation: "deferred; requires approved fee-component contract"

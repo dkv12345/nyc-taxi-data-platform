@@ -1,25 +1,37 @@
-# ==============================================================================
-# Domain Data Quality Rules - Mobility Domain
-# ==============================================================================
-# Phase 3 Placeholder Specification:
-#   - Domain-specific assertions for spatial movement, origin-destination zone
-#     validity (PULocationID / DOLocationID), passenger count semantics, and
-#     route/corridor aggregations.
-#   - Aligned with DEC-01..DEC-10 and validation gates TR-007, TR-008, TR-009.
-# ==============================================================================
-version: "1.0.0"
+version: "1.1.0"
 domain: "mobility"
-layer: "gold"
+layer: "silver"
 references:
   decisions:
-    - "DEC-01"
-    - "DEC-04"
+    - "DEC-02"
     - "DEC-09"
-    - "DEC-10"
   technical_requirements:
     - "TR-007"
-    - "TR-008"
     - "TR-009"
 
-# Placeholder rule list to be populated in Phase 3
-rules: []
+location_reference:
+  key: "location_id"
+  required: "non-null and unique in the versioned zone lookup"
+  join: "left join; lookup join must not increase trip row count"
+  null_or_unmatched:
+    rule_id: "DQ-LOC-01"
+    disposition: "QUARANTINE"
+  special_location_ids:
+    - id: 264
+      type: "UNKNOWN"
+      disposition: "retain and flag"
+    - id: 265
+      type: "OUTSIDE_NYC"
+      disposition: "retain and flag"
+
+silver_flags:
+  - name: "is_special_pickup_zone"
+    condition: "pu_location_id IN (264, 265)"
+  - name: "is_special_dropoff_zone"
+    condition: "do_location_id IN (264, 265)"
+  - name: "is_special_zone"
+    condition: "pickup or dropoff is a valid special location"
+
+implementation:
+  model: "int_trips_dq"
+  passenger_count_semantics: "source value retained; no additional Silver rejection rule approved"

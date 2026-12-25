@@ -1,0 +1,24 @@
+aws:
+  region: ap-southeast-1
+  expected_account_id: "REPLACE_WITH_12_DIGIT_ACCOUNT_ID"
+
+s3:
+  bucket: nyc-taxi-data-platform-central-2026
+  sandbox_prefix: sandbox/REPLACE_WITH_YOUR_USER
+  athena_results_location: s3://nyc-taxi-data-platform-central-2026/sandbox/REPLACE_WITH_YOUR_USER/artifacts/athena-results/
+
+athena:
+  catalog: AwsDataCatalog
+  raw_database: nyc_taxi_raw
+  workgroup: phase3_dev
+  yellow_trips_table: yellow_taxi_raw
+  zone_lookup_table: taxi_zone_lookup
+  zone_id_column: locationid
+
+versions:
+  schema_version: DEV_RAW_CATALOG_V1
+  dq_rule_version: DQ_RULE_CATALOG_V1.1
+
+expected_schema_fingerprints:
+  yellow_taxi_raw: B13199FBF2D7C1F147ED020561FDF79AA902E3BAC1DC13D86CA14AFAD147BC72
+  taxi_zone_lookup: A808FC790DB990899CEAB79B237F91A1A0A5F45FCB4F48A6BD46C361776E1711

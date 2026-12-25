@@ -1,0 +1,28 @@
+name: nyc_taxi_phase3
+version: "1.0.0"
+config-version: 2
+
+profile: nyc_taxi_data_platform
+
+model-paths: ["models"]
+macro-paths: ["macros"]
+test-paths: ["tests"]
+clean-targets: ["target", "dbt_packages"]
+
+vars:
+  dq_global_scope_start: "2025-03-01 00:00:00"
+  dq_global_scope_end: "2025-06-01 00:00:00"
+  dq_rule_version: "DQ_RULE_CATALOG_V1.1"
+  schema_version: "DEV_RAW_CATALOG_V1"
+
+models:
+  nyc_taxi_phase3:
+    bronze:
+      +materialized: view
+    silver:
+      +tags: ["phase3"]
+      +materialized: incremental
+      +table_type: hive
+      +format: parquet
+      +incremental_strategy: append
+      +on_schema_change: fail

@@ -1,0 +1,409 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from uuid import uuid4
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+try:
+    from scripts.m1_inventory import batch_scope, load_config, validate_batch_id
+    from scripts.m3_m4_publish import publish_m3_m4
+except ModuleNotFoundError:
+    from m1_inventory import batch_scope, load_config, validate_batch_id
+    from m3_m4_publish import publish_m3_m4
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DBT_PROJECT = REPO_ROOT / "dbt_project"
+M1_SCRIPT = REPO_ROOT / "scripts" / "m1_inventory.py"
+M2_SCRIPT = REPO_ROOT / "scripts" / "m2_publish.py"
+M2_FAILURE_RE = re.compile(r"^[a-z0-9_]{1,128}$")
+
+
+def log_event(
+    *,
+    environment: str,
+    batch_id: str,
+    airflow_run_id: str,
+    stage: str,
+    result: str,
+    **details: Any,
+) -> None:
+    event = {
+        "environment": environment,
+        "dataset_id": "tlc_yellow",
+        "logical_batch_id": batch_id,
+        "airflow_run_id": airflow_run_id,
+        "stage": stage,
+        "result": result,
+        **details,
+    }
+    print(json.dumps(event, sort_keys=True, default=str), flush=True)
+
+
+def run_command(args: list[str], stage: str, batch_id: str, airflow_run_id: str) -> None:
+    started = time.monotonic()
+    print(
+        json.dumps(
+            {
+                "stage": stage,
+                "logical_batch_id": batch_id,
+                "airflow_run_id": airflow_run_id,
+                "event": "command_start",
+                "command": args,
+            }
+        ),
+        flush=True,
+    )
+    completed = subprocess.run(args, cwd=REPO_ROOT, check=False)
+    print(
+        json.dumps(
+            {
+                "stage": stage,
+                "logical_batch_id": batch_id,
+                "airflow_run_id": airflow_run_id,
+                "event": "command_complete",
+                "result": "SUCCESS" if completed.returncode == 0 else "FAILED",
+                "duration_seconds": round(time.monotonic() - started, 3),
+                "exit_code": completed.returncode,
+            }
+        ),
+        flush=True,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"{stage} failed with exit code {completed.returncode}")
+
+
+def dbt_command() -> str:
+    return os.environ.get("DBT_BIN", "dbt")
+
+
+def dbt_common_arguments(vars_yaml: str) -> list[str]:
+    profiles_dir = os.environ.get("DBT_PROFILES_DIR", str(DBT_PROJECT))
+    target = os.environ.get("DBT_TARGET", "dev")
+    return [
+        "--project-dir",
+        str(DBT_PROJECT),
+        "--profiles-dir",
+        profiles_dir,
+        "--target",
+        target,
+        "--threads",
+        os.environ.get("DBT_THREADS", "2"),
+        "--vars",
+        vars_yaml,
+    ]
+
+
+def read_successful_m1(batch_id: str, source_month: str) -> dict[str, Any]:
+    path = DBT_PROJECT / "target" / "m1" / f"batch_id={batch_id}" / "M1_landing_manifest.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"M1 manifest does not exist: {path}")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        manifest.get("status") != "SUCCESS"
+        or manifest.get("batch_id") != batch_id
+        or manifest.get("source_month") != source_month
+    ):
+        raise ValueError(f"M1 manifest is not a successful match for {batch_id}")
+    return manifest
+
+
+def manifest_checksums(manifest: dict[str, Any], source_month: str) -> tuple[str, str]:
+    source = [
+        item
+        for item in manifest.get("objects", [])
+        if item.get("key", "").endswith(f"yellow_tripdata_{source_month}.parquet")
+    ]
+    zones = [
+        item
+        for item in manifest.get("objects", [])
+        if item.get("key") == "raw/zone_lookup/taxi_zone_lookup.csv"
+    ]
+    if len(source) != 1 or len(zones) != 1:
+        raise ValueError("M1 must contain one taxi source and one zone lookup object")
+    return str(source[0]["source_sha256"]), str(zones[0]["source_sha256"])
+
+
+def publish_failed_m2(
+    *,
+    batch_id: str,
+    source_month: str,
+    source_checksum: str,
+    zone_checksum: str,
+    run_id: str,
+    airflow_run_id: str,
+    failure_reason: str,
+    config_path: Path,
+) -> None:
+    reason = failure_reason if M2_FAILURE_RE.fullmatch(failure_reason) else "phase3_batch_failed"
+    run_command(
+        [
+            sys.executable,
+            str(M2_SCRIPT),
+            "--config",
+            str(config_path),
+            "--batch-id",
+            batch_id,
+            "--source-month",
+            source_month,
+            "--source-checksum",
+            source_checksum,
+            "--zone-checksum",
+            zone_checksum,
+            "--dbt-run-id",
+            run_id,
+            "--airflow-run-id",
+            airflow_run_id,
+            "--failure-reason",
+            reason,
+        ],
+        "m2_failure_evidence",
+        batch_id,
+        run_id,
+    )
+
+
+def run_batch(
+    *,
+    batch_id: str,
+    source_month: str,
+    airflow_run_id: str,
+    config_path: Path | None = None,
+) -> dict[str, str]:
+    validate_batch_id(batch_id, source_month)
+    config_path = config_path or Path(
+        os.environ.get(
+            "PHASE3_CONFIG_PATH", str(REPO_ROOT / "configs" / "phase3_m1.yaml")
+        )
+    )
+    config_path = config_path.resolve()
+    config = load_config(config_path)
+    environment = os.environ.get("ENVIRONMENT", "dev")
+    started = time.monotonic()
+    scope = batch_scope(batch_id, source_month)
+    log_event(
+        environment=environment,
+        batch_id=batch_id,
+        airflow_run_id=airflow_run_id,
+        stage="batch_start",
+        result="STARTED",
+        source_month=source_month,
+        source_version="pending_m1",
+        rules_version=config["dq_rule_version"],
+    )
+
+    m1_path = DBT_PROJECT / "target" / "m1" / f"batch_id={batch_id}" / "M1_landing_manifest.json"
+    if not m1_path.is_file():
+        run_command(
+            [
+                sys.executable,
+                str(M1_SCRIPT),
+                "--config",
+                str(config_path),
+                "--batch-id",
+                batch_id,
+                "--source-month",
+                source_month,
+                "--airflow-run-id",
+                airflow_run_id,
+                "--publish",
+            ],
+            "m1_inventory",
+            batch_id,
+            airflow_run_id,
+        )
+    m1 = read_successful_m1(batch_id, source_month)
+    source_checksum, zone_checksum = manifest_checksums(m1, source_month)
+    vars_dict: dict[str, Any] = {
+        "source_month": source_month,
+        "batch_id": batch_id,
+        "source_checksum": source_checksum,
+        "zone_lookup_checksum": zone_checksum,
+    }
+    if batch_id.startswith("daily_"):
+        vars_dict.update(
+            {
+                "batch_start": f"{scope['start']} 00:00:00",
+                "batch_end": f"{scope['end']} 00:00:00",
+                "include_unassigned_records": bool(scope["include_unassigned"]),
+            }
+        )
+    vars_yaml = yaml.safe_dump(vars_dict, default_flow_style=True, sort_keys=False).strip()
+    dbt = dbt_command()
+    common = dbt_common_arguments(vars_yaml)
+    stage = "dq_and_gate_build"
+    dbt_run_id: str | None = None
+    m2_attempted = False
+    try:
+        run_command(
+            [dbt, "run", *common, "--select", "int_trips_dq", "int_publish_gate"],
+            stage,
+            batch_id,
+            airflow_run_id,
+        )
+        stage = "publish_gate_test"
+        run_command(
+            [dbt, "test", *common, "--select", "int_publish_gate_no_block"],
+            stage,
+            batch_id,
+            airflow_run_id,
+        )
+        stage = "silver_build"
+        run_command(
+            [dbt, "run", *common, "--select", "silver_trips", "silver_trips_quarantine"],
+            stage,
+            batch_id,
+            airflow_run_id,
+        )
+        run_results_path = DBT_PROJECT / "target" / "run_results.json"
+        run_results = json.loads(run_results_path.read_text(encoding="utf-8"))
+        dbt_run_id = str(run_results.get("metadata", {}).get("invocation_id", ""))
+        if not dbt_run_id:
+            raise RuntimeError("dbt run_results.json has no invocation_id")
+
+        stage = "silver_tests"
+        test_selection = [
+            "source:raw",
+            "bronze_yellow_trips",
+            "bronze_taxi_zones",
+            "int_trips_dq_contract",
+            "int_publish_gate_no_block",
+            "silver_trips",
+            "silver_trips_quarantine",
+            "silver_batch_reconciliation",
+            "silver_disposition_contract",
+            "silver_manifest_metadata",
+            "silver_trip_id_unique",
+        ]
+        run_command(
+            [
+                dbt,
+                "test",
+                *common,
+                "--select",
+                *test_selection,
+                "--exclude",
+                "phase3_daily_may_superseded_batch_absent",
+            ],
+            stage,
+            batch_id,
+            airflow_run_id,
+        )
+        run_results = json.loads(run_results_path.read_text(encoding="utf-8"))
+        statuses = [item.get("status") for item in run_results.get("results", [])]
+        if len(statuses) != 31 or any(status != "pass" for status in statuses):
+            raise RuntimeError(
+                f"Expected 31 passing dbt tests, got {len(statuses)} results"
+            )
+
+        stage = "m2_reconciliation"
+        m2_attempted = True
+        run_command(
+            [
+                sys.executable,
+                str(M2_SCRIPT),
+                "--config",
+                str(config_path),
+                "--batch-id",
+                batch_id,
+                "--source-month",
+                source_month,
+                "--source-checksum",
+                source_checksum,
+                "--zone-checksum",
+                zone_checksum,
+                "--dbt-run-id",
+                dbt_run_id,
+                "--airflow-run-id",
+                airflow_run_id,
+            ],
+            stage,
+            batch_id,
+            airflow_run_id,
+        )
+        m2_path = (
+            DBT_PROJECT
+            / "target"
+            / "m2"
+            / f"batch_id={batch_id}"
+            / f"run_id={dbt_run_id}"
+            / "M2_silver_manifest.json"
+        )
+        stage = "m3_m4_publication_evidence"
+        result = publish_m3_m4(m2_path, airflow_run_id, config_path)
+        result["source_version"] = source_checksum
+        result["rules_version"] = config["dq_rule_version"]
+        log_event(
+            environment=environment,
+            batch_id=batch_id,
+            airflow_run_id=airflow_run_id,
+            stage="batch_complete",
+            result="PUBLISHED_WITH_DEV_LIMITATION",
+            source_version=source_checksum,
+            rules_version=config["dq_rule_version"],
+            run_id=dbt_run_id,
+            m3_uri=result["m3_uri"],
+            m4_uri=result["m4_uri"],
+            atomic_pointer_swap=False,
+            duration_seconds=round(time.monotonic() - started, 3),
+        )
+        return result
+    except Exception:
+        if dbt_run_id is None:
+            dbt_run_id = str(uuid4())
+        if dbt_run_id and not m2_attempted:
+            try:
+                publish_failed_m2(
+                    batch_id=batch_id,
+                    source_month=source_month,
+                    source_checksum=source_checksum,
+                    zone_checksum=zone_checksum,
+                    run_id=dbt_run_id,
+                    airflow_run_id=airflow_run_id,
+                    failure_reason=stage,
+                    config_path=config_path,
+                )
+            except Exception as publish_error:  # noqa: BLE001 - keep original stage failure
+                print(f"FAILED M2 diagnostic could not be published: {publish_error}", file=sys.stderr)
+        log_event(
+            environment=environment,
+            batch_id=batch_id,
+            airflow_run_id=airflow_run_id,
+            stage=stage,
+            result="FAILED",
+            source_version=source_checksum,
+            rules_version=config["dq_rule_version"],
+            error_code=stage,
+            duration_seconds=round(time.monotonic() - started, 3),
+        )
+        raise
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Run one Phase 3 Silver batch from Airflow.")
+    parser.add_argument("--batch-id", required=True)
+    parser.add_argument("--source-month", required=True)
+    parser.add_argument("--airflow-run-id", required=True)
+    parser.add_argument("--config", type=Path)
+    args = parser.parse_args(argv)
+    run_batch(
+        batch_id=args.batch_id,
+        source_month=args.source_month,
+        airflow_run_id=args.airflow_run_id,
+        config_path=args.config,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

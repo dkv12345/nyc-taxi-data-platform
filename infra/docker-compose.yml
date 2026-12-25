@@ -12,12 +12,20 @@ x-airflow-common: &airflow-common
     AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
     AIRFLOW__CORE__PARALLELISM: "2"
     AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "2"
+    ENVIRONMENT: ${ENVIRONMENT:-dev}
+    DBT_TARGET: ${DBT_TARGET:-dev}
+    DBT_PROFILES_DIR: /opt/airflow/dbt_project
+    PHASE3_CONFIG_PATH: /opt/airflow/configs/phase3_m1.yaml
+    PHASE3_STATE_DB_CONN: postgresql+psycopg2://${POSTGRES_USER:-airflow}:${POSTGRES_PASSWORD:?Missing POSTGRES_PASSWORD in infra/.env}@postgres:5432/${POSTGRES_DB:-airflow}
+    PHASE3_ALERT_TOPIC_ARN: ${PHASE3_ALERT_TOPIC_ARN:-}
+    PYTHONPATH: /opt/airflow:/opt/airflow/scripts
   user: "${AIRFLOW_UID:-50000}:0"
   volumes:
     - ../airflow/dags:/opt/airflow/dags
     - ../airflow/plugins:/opt/airflow/plugins
     - ../dbt_project:/opt/airflow/dbt_project
     - ../configs:/opt/airflow/configs
+    - ../scripts:/opt/airflow/scripts:ro
     - airflow_logs:/opt/airflow/logs
   depends_on:
     postgres:

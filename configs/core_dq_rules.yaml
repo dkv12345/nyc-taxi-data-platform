@@ -1,37 +1,117 @@
-# ==============================================================================
-# Core Data Quality Rules (Raw -> Silver Gatekeeper)
-# ==============================================================================
-# Phase 3 Placeholder Specification:
-#   - Implements foundational schema, nullability, temporal, geospatial, and
-#     monetary integrity checks derived from architectural decisions DEC-01..DEC-10.
-#   - Aligned with technical validation requirements TR-007 (Clean Data Validation),
-#     TR-008 (Quarantine Routing & Reason Tagging), and TR-009 (Reconciliation Audit).
-#
-# Decision Traceability Matrix (to be populated in Phase 3):
-#   - DEC-01..DEC-03: Primary grain, mandatory identifiers, timestamp bounds
-#   - DEC-04..DEC-06: Trip distance, duration, and speed sanity thresholds
-#   - DEC-07..DEC-08: Fare, surcharge, tip, toll, and total_amount rules
-#   - DEC-09..DEC-10: Valid TLC LocationIDs & standardized quarantine error codes
-# ==============================================================================
-version: "1.0.0"
+# Core row-level rule catalog cross-checked against the DQ and Silver models.
+version: "1.1.0"
 layer: "silver"
-rule_set: "core_dq_rules"
+rule_set: "DQ_RULE_CATALOG_V1.1"
 references:
   decisions:
     - "DEC-01"
     - "DEC-02"
     - "DEC-03"
     - "DEC-04"
-    - "DEC-05"
-    - "DEC-06"
-    - "DEC-07"
-    - "DEC-08"
-    - "DEC-09"
-    - "DEC-10"
   technical_requirements:
     - "TR-007"
     - "TR-008"
     - "TR-009"
 
-# Placeholder rule list to be populated in Phase 3 (feat/dq-glue-etl)
-rules: []
+scope:
+  start_inclusive: "2025-03-01 00:00:00"
+  end_exclusive: "2025-06-01 00:00:00"
+  timezone: "America/New_York"
+
+candidate_key:
+  name: "yellow_taxi_trip_candidate_v1"
+  grain: "one source record per Yellow Taxi trip"
+  decision_status: "user_confirmed_for_DEV; BA/Lead sign-off pending for QAS/PRD"
+  fields:
+    - "vendorid"
+    - "tpep_pickup_datetime"
+    - "tpep_dropoff_datetime"
+    - "pulocationid"
+    - "dolocationid"
+    - "total_amount"
+  bronze_aliases:
+    - "vendor_id"
+    - "pickup_datetime"
+    - "dropoff_datetime"
+    - "pu_location_id"
+    - "do_location_id"
+    - "total_amount"
+  hash: "SHA-256"
+  delimiter: "|"
+  null_value: ""
+  normalization:
+    integer: "CAST(value AS VARCHAR)"
+    timestamp: "date_format(value, '%Y-%m-%d %H:%i:%s')"
+    amount: "CAST(CAST(ROUND(value, 2) AS DECIMAL(10,2)) AS VARCHAR)"
+  deduplication:
+    partition_by: "trip_id within selected batch"
+    keep: "first by source_file then stable ordering of remaining source fields"
+    excess_disposition: "QUARANTINE"
+    excess_rule_id: "DQ-DUP-01"
+
+rules:
+  - rule_id: "DQ-SCP-01"
+    priority: 1
+    category: "scope"
+    condition: "pickup_datetime IS NULL or pickup_datetime outside global scope"
+    null_behavior: "pickup NULL is DQ quarantine; valid pickup outside scope is excluded"
+    reason_codes:
+      - "PICKUP_NULL"
+      - "SCOPE_OUT"
+    disposition: "QUARANTINE_OR_SCOPE_EXCLUDED"
+  - rule_id: "DQ-SCP-02"
+    priority: 2
+    category: "scope"
+    condition: "pickup month does not match source_file_month"
+    reason_codes:
+      - "SOURCE_MONTH_MISMATCH"
+    disposition: "QUARANTINE"
+  - rule_id: "DQ-TIME-01"
+    priority: 3
+    category: "temporal"
+    condition: "dropoff_datetime IS NULL or dropoff_datetime <= pickup_datetime"
+    reason_codes:
+      - "DROPOFF_NULL"
+      - "DUR_LE_0"
+    disposition: "QUARANTINE"
+  - rule_id: "DQ-DIST-01"
+    priority: 4
+    category: "measurement"
+    condition: "trip_distance_mile IS NULL or trip_distance_mile <= 0"
+    reason_codes:
+      - "DIST_NULL"
+      - "DIST_LE_0"
+    disposition: "QUARANTINE"
+  - rule_id: "DQ-LOC-01"
+    priority: 5
+    category: "reference"
+    condition: "PU or DO location is NULL or unmatched to the zone lookup"
+    exceptions:
+      valid_special_location_ids:
+        - 264
+        - 265
+    reason_codes:
+      - "LOC_NULL"
+      - "LOC_UNMATCHED"
+    disposition: "QUARANTINE"
+  - rule_id: "DQ-DUP-01"
+    priority: 6
+    category: "uniqueness"
+    condition: "trip_id occurs more than once in the selected batch"
+    reason_codes:
+      - "DUP_CANDIDATE_KEY"
+    disposition: "QUARANTINE_EXCESS_ROWS"
+
+non_quarantine_flags:
+  performance:
+    version: "TR009_PERFORMANCE_V1.1"
+    rules:
+      - name: "is_distance_outlier"
+        condition: "trip_distance_km > 160"
+      - name: "is_duration_outlier"
+        condition: "trip_duration_min > 1440"
+      - name: "is_speed_outlier"
+        condition: "trip_speed_kmh > 160"
+    disposition: "retain_in_silver_and_exclude_from_performance_kpis"
+  financial:
+    null_or_negative_amounts: "retain_in_silver; eligibility flags are false"

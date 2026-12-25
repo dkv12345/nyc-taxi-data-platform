@@ -1,32 +1,14 @@
-# ==============================================================================
-# dbt-athena Profiles Template for NYC Taxi Data Platform
-# Copy to ~/.dbt/profiles.yml or dbt_project/profiles.yml locally.
-# NEVER commit profiles.yml. Uses IAM Role / default AWS credential chain.
-# ==============================================================================
-
 nyc_taxi_data_platform:
   target: dev
   outputs:
     dev:
       type: athena
       region_name: ap-southeast-1
-      s3_staging_dir: s3://nyc-taxi-data-platform-central-2026/athena-results/
-      s3_data_dir: s3://nyc-taxi-data-platform-central-2026/sandbox/
-      s3_data_naming: schema_table
-      database: awsdatacatalog
+      s3_staging_dir: s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/artifacts/athena-results/
+      s3_data_dir: s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/
+      s3_data_naming: table_unique
+      database: AwsDataCatalog
       schema: nyc_taxi_sandbox
-      work_group: primary
-      threads: 4
-      num_retries: 3
-
-    prod:
-      type: athena
-      region_name: ap-southeast-1
-      s3_staging_dir: s3://nyc-taxi-data-platform-central-2026/athena-results/
-      s3_data_dir: s3://nyc-taxi-data-platform-central-2026/gold/
-      s3_data_naming: schema_table
-      database: awsdatacatalog
-      schema: nyc_taxi_gold
-      work_group: primary
-      threads: 4
-      num_retries: 3
+      work_group: phase3_dev
+      threads: 2
+      num_retries: 10

@@ -3,8 +3,7 @@
 
 ## Related Branch / Component
 - [ ] `feat/infra-airflow` (Infrastructure, Docker/EC2, Airflow DAGs)
-- [ ] `feat/dq-glue-etl` (AWS Glue PySpark ETL, DQ Rules, Manifests)
-- [ ] `feat/dbt-modeling` (dbt-athena Staging & Gold Marts)
+- [ ] `feat/phase3-ingestion-silver` (dbt/Athena Bronze, DQ Gate, Silver, Quarantine)
 - [ ] `configs` / `docs` (Central configuration or ADR documentation)
 
 ## Security & Secret Hygiene Checklist (Mandatory)
@@ -14,7 +13,7 @@
 
 ## Validation & Testing Checklist
 - [ ] All YAML configuration files under `configs/` pass syntax validation (`make lint`).
-- [ ] Tested end-to-end against isolated development schema `nyc_taxi_sandbox` (`s3://nyc-taxi-data-platform-central-2026/sandbox/`) before targeting `nyc_taxi_gold`.
+- [ ] If AWS was used, confirmed `phase3_dev`, `nyc_taxi_sandbox`, and the personal `sandbox/nhat-huy/` output prefix; Raw was read-only.
 - [ ] Athena / dbt / Glue execution logs or query validation evidence attached below.
 
 ## Evidence / Verification Notes

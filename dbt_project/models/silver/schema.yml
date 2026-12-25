@@ -1,0 +1,64 @@
+version: 2
+
+models:
+  - name: silver_trips
+    description: >
+      Incremental Hive Parquet table containing one retained row per approved
+      candidate trip_id in the selected batch. All output is isolated to the
+      nhat-huy sandbox target.
+    columns:
+      - name: trip_id
+        data_tests:
+          - not_null
+          - unique
+      - name: batch_id
+        data_tests:
+          - not_null
+      - name: dq_rule_version
+        data_tests:
+          - not_null
+      - name: source_checksum
+        data_tests:
+          - not_null
+      - name: zone_lookup_checksum
+        data_tests:
+          - not_null
+      - name: schema_version
+        data_tests:
+          - not_null
+      - name: pickup_date
+        data_tests:
+          - not_null
+
+  - name: silver_trips_quarantine
+    description: >
+      Incremental Hive Parquet disposition table for DQ rejects, duplicate excess
+      rows, and out-of-scope records, preserving source and DQ lineage.
+    columns:
+      - name: quarantine_record_id
+        data_tests:
+          - not_null
+          - unique
+      - name: dq_status
+        data_tests:
+          - not_null
+          - accepted_values:
+              values: ["QUARANTINE", "SCOPE_EXCLUDED"]
+      - name: dq_primary_reason
+        data_tests:
+          - not_null
+      - name: batch_id
+        data_tests:
+          - not_null
+      - name: dq_rule_version
+        data_tests:
+          - not_null
+      - name: source_checksum
+        data_tests:
+          - not_null
+      - name: zone_lookup_checksum
+        data_tests:
+          - not_null
+      - name: schema_version
+        data_tests:
+          - not_null

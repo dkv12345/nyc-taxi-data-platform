@@ -11,6 +11,7 @@
 *.key
 profiles.yml
 !profiles.yml.example
+configs/phase3_m1.yaml
 
 # 2. Python / PySpark / Glue Local Artifacts
 __pycache__/
@@ -32,6 +33,7 @@ htmlcov/
 dbt_project/target/
 dbt_project/dbt_packages/
 dbt_project/logs/
+dbt_project/.user.yml
 
 # 4. Apache Airflow Local Artifacts
 airflow/logs/

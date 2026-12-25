@@ -1,19 +1,19 @@
 # NYC Taxi Data Platform
 
-Production-grade batch Lakehouse data platform on AWS processing **NYC TLC Yellow Taxi** trip records (`2025-03`, `2025-04`, `2025-05`) through a governed **Medallion Architecture** (`Raw -> Silver -> Gold`) with automated Data Quality (DQ) gatekeeping, quarantine routing, reconciliation auditing, and domain marts.
+DEV implementation of an AWS batch Lakehouse for **NYC TLC Yellow Taxi** records (`2025-03`–`2025-05`). Raw is read-only; Bronze/DQ/Silver use dbt + Athena and publish only to `nyc_taxi_sandbox` and the personal S3 sandbox. Gold and Airflow orchestration remain later phases.
 
 ---
 
-## 1. Architecture & AWS Foundation (Single Source of Truth)
+## 1. Architecture & configuration map
 
-All runtime infrastructure parameters are centrally defined in [`configs/project_config.yaml`](configs/project_config.yaml):
+[`configs/project_config.yaml`](configs/project_config.yaml) is a human-reviewed reference for the approved AWS, S3, Glue, and Athena values; dbt does **not** load it automatically. The live dbt connection is configured in the local, gitignored `dbt_project/profiles.yml`; global defaults are in `dbt_project/dbt_project.yml`; Hive Parquet locations are in the Silver model `config()` blocks. Keep these values aligned when changing an environment or output prefix.
 
 | Parameter | Value |
 | :--- | :--- |
 | **AWS Account ID** | `539524425313` |
 | **AWS Region** | `ap-southeast-1` |
 | **Central S3 Bucket** | `nyc-taxi-data-platform-central-2026` |
-| **Athena Workgroup** | `primary` (`s3://nyc-taxi-data-platform-central-2026/athena-results/`) |
+| **Athena Workgroup** | `phase3_dev` (`s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/artifacts/athena-results/`) |
 | **Orchestration IAM Role** | `EC2-Airflow-DataPlatform-Role` |
 | **Initial Batch Scope** | `["2025-03", "2025-04", "2025-05"]` |
 
@@ -22,13 +22,13 @@ All runtime infrastructure parameters are centrally defined in [`configs/project
 1. **Raw Layer (`nyc_taxi_raw`)**
    - Immutable landing zone on S3 (`raw/yellow_taxi/`, `raw/zone_lookup/`).
    - Catalog tables: `yellow_taxi_raw`, `taxi_zone_lookup`.
-2. **Silver Layer (`nyc_taxi_silver`)**
-   - AWS Glue PySpark ETL enforces core DQ rules (`configs/core_dq_rules.yaml`) and writes execution manifests (`artifacts/manifests/`).
-   - Valid records land in `silver/` (`fact_trips_clean`); rejected records with reason codes route to `silver/quarantine/` (`quarantine_trips`).
-3. **Gold Layer (`nyc_taxi_gold`) & Dev Sandbox (`nyc_taxi_sandbox`)**
-   - Modeled via **dbt-athena** with dimensional core & domain marts (`Mobility`, `Finance`, `Performance`).
-   - Target tables: `fct_trips_gold`, `dim_zones`, `dim_datetime`, `dim_payment_type`, `audit_reconciliation_log`.
-   - Non-production runs (`--target dev`) are strictly isolated in `nyc_taxi_sandbox` (`s3://nyc-taxi-data-platform-central-2026/sandbox/`) via `generate_schema_name.sql`.
+2. **Bronze/DQ/Silver DEV (`nyc_taxi_sandbox`)**
+   - dbt + Athena Bronze views read `nyc_taxi_raw` without copying or modifying Raw.
+   - `int_trips_dq` classifies core DQ, scope, finance, mobility and performance flags; a publish gate enforces the DEV quarantine-rate thresholds.
+   - Incremental Hive Parquet tables `nhat_huy__silver_trips` and `nhat_huy__silver_trips_quarantine` use date/source-month partitions, row-level lineage, and M1 checksums. Matching batch/checksum reruns do not append duplicates; changed checksums require an explicit backfill.
+   - All outputs are restricted to `sandbox/nhat-huy/`; this DEV implementation is not a production release.
+3. **Gold & Airflow**
+   - Gold marts and Airflow orchestration are not part of the current Bronze/Silver completion.
 
 ---
 
@@ -42,18 +42,19 @@ nyc-taxi-data-platform/
 ├── infra/
 │   └── .env.example                    # Safe environment variable template for EC2/Airflow
 ├── configs/
-│   ├── project_config.yaml             # Single Source of Truth for AWS, S3, Glue, Athena
-│   ├── core_dq_rules.yaml              # Raw -> Silver gatekeeper DQ rules (Phase 3)
-│   └── domain_rules/                   # Gold domain assertions (mobility, finance, performance)
+│   ├── project_config.yaml             # Human-reviewed reference; not auto-loaded by dbt
+│   ├── core_dq_rules.yaml              # DQ catalog cross-checked against executable SQL
+│   └── domain_rules/                   # Domain rule catalogs cross-checked by tests
 ├── glue_jobs/
 │   ├── jobs/                           # PySpark ETL entrypoints
 │   ├── utils/                          # Shared DQ evaluation & manifest writers
 │   ├── manifests/                      # JSON schemas & sample run manifests
 │   └── tests/                          # PySpark unit tests
 ├── dbt_project/
-│   ├── profiles.yml.example            # dbt-athena dev (sandbox) & prod (gold) template
+│   ├── profiles.yml                    # local/gitignored; phase3_dev sandbox target
 │   ├── macros/generate_schema_name.sql # Enforces prod -> nyc_taxi_gold, dev -> nyc_taxi_sandbox
-│   ├── models/staging/                 # Silver source views
+│   ├── models/staging/                 # DQ work view and publish gate
+│   ├── models/silver/                  # Incremental Hive Parquet clean/quarantine
 │   ├── models/marts/                   # core, mobility, finance, performance marts
 │   └── tests/                          # Singular & reconciliation dbt tests
 ├── airflow/
@@ -61,7 +62,8 @@ nyc-taxi-data-platform/
 │   └── plugins/                        # Custom Airflow operators/sensors
 ├── docs/
 │   ├── adr/                            # Architecture Decision Records (DEC-01..DEC-10)
-│   └── architecture/                   # System diagrams & technical specs (TR-007..TR-009)
+│   ├── architecture/                   # System diagrams & technical specs (TR-007..TR-009)
+│   └── huong_dan_su_dung_dbt_phase3_vi.md # Step-by-step Bronze -> Silver guide
 ├── .gitignore
 ├── Makefile
 └── README.md
@@ -71,12 +73,11 @@ nyc-taxi-data-platform/
 
 ## 3. Git Branching Strategy
 
-`main` holds validated, deployable code protected by CI quality gates. Feature development is isolated across three workstream branches:
+`main` holds validated, deployable code protected by CI quality gates. Feature development is isolated by workstream:
 
 - `main`: Protected integration & release baseline.
-- `feat/infra-airflow`: EC2 Docker Compose setup, IAM integration, and Apache Airflow orchestration DAGs.
-- `feat/dq-glue-etl`: AWS Glue PySpark jobs, declarative DQ engine (`DEC-01`..`DEC-10`), quarantine routing, and run manifests.
-- `feat/dbt-modeling`: `dbt-athena` staging models, star-schema core dimensions/facts, domain marts, and reconciliation audits.
+- `feat/phase3-ingestion-silver`: dbt/Athena Bronze, DQ gate, Silver and Quarantine DEV models.
+- Airflow and Gold work remain deferred until Phase 3 data validation is complete.
 
 All pull requests into `main` must pass `.github/workflows/ci_quality_gate.yml` and confirm testing on `nyc_taxi_sandbox`.
 
@@ -85,19 +86,13 @@ All pull requests into `main` must pass `.github/workflows/ci_quality_gate.yml` 
 ## 4. Quickstart Commands
 
 ```bash
-# 1. Configure local environment & dbt profile from safe templates (never committed)
-cp infra/.env.example infra/.env
-cp dbt_project/profiles.yml.example dbt_project/profiles.yml
-
-# 2. Validate YAML configurations & verify no forbidden files are tracked
-make lint
-
-# 3. Sync configs, Glue scripts, and manifest schemas to central S3 artifacts prefixes
-make sync-artifacts
-
-# 4. Run dbt models & tests safely in the isolated dev sandbox (nyc_taxi_sandbox)
-make dbt-dev
-
-# 5. Clean local caches and dbt build artifacts
-make clean
+# Run from PowerShell at repository root; profile is local and gitignored.
+.\.venv\Scripts\python.exe -m pytest -q .\dbt_project\tests .\scripts\tests
+Set-Location .\dbt_project
+..\.venv\Scripts\dbt.exe parse --profiles-dir . --target dev
+..\.venv\Scripts\dbt.exe debug --profiles-dir . --target dev
 ```
+
+Do not use `make sync-artifacts` or generic targets that write to shared/root S3 prefixes. For a batch, generate/review its M1 manifest, run the DQ publish gate, then run Silver and all dbt tests with the matching M1 checksums.
+
+For the beginner-friendly command-by-command workflow, YAML responsibilities, and Athena-generated Parquet filenames, see [`docs/huong_dan_su_dung_dbt_phase3_vi.md`](docs/huong_dan_su_dbt_phase3_vi.md).

@@ -22,14 +22,17 @@ s3:
   prefixes:
     raw_yellow_taxi: "s3://nyc-taxi-data-platform-central-2026/raw/yellow_taxi/"
     raw_zone_lookup: "s3://nyc-taxi-data-platform-central-2026/raw/zone_lookup/"
-    silver_clean: "s3://nyc-taxi-data-platform-central-2026/silver/"
-    silver_quarantine: "s3://nyc-taxi-data-platform-central-2026/silver/quarantine/"
-    gold: "s3://nyc-taxi-data-platform-central-2026/gold/"
-    artifacts_configs: "s3://nyc-taxi-data-platform-central-2026/artifacts/configs/"
-    artifacts_glue_jobs: "s3://nyc-taxi-data-platform-central-2026/artifacts/glue_jobs/"
-    artifacts_manifests: "s3://nyc-taxi-data-platform-central-2026/artifacts/manifests/"
-    athena_results: "s3://nyc-taxi-data-platform-central-2026/athena-results/"
-    sandbox_root: "s3://nyc-taxi-data-platform-central-2026/sandbox/"
+    silver_clean: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/silver/silver_trips/"
+    silver_quarantine: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/silver/quarantine/silver_trips_quarantine/"
+    silver_clean_export: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/silver/exports/silver_trips/"
+    silver_quarantine_export: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/silver/exports/silver_trips_quarantine/"
+    silver_export_staging: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/artifacts/silver-export-staging/"
+    gold: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/gold/"
+    artifacts_configs: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/artifacts/configs/"
+    artifacts_glue_jobs: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/artifacts/glue_jobs/"
+    artifacts_manifests: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/artifacts/manifests/"
+    athena_results: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/artifacts/athena-results/"
+    sandbox_root: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/"
 
 glue_catalog:
   databases:
@@ -39,10 +42,10 @@ glue_catalog:
         yellow_taxi_raw: "yellow_taxi_raw"
         taxi_zone_lookup: "taxi_zone_lookup"
     silver:
-      name: "nyc_taxi_silver"
+      name: "nyc_taxi_sandbox"
       tables:
-        fact_trips_clean: "fact_trips_clean"
-        quarantine_trips: "quarantine_trips"
+        fact_trips_clean: "nhat_huy__silver_trips"
+        quarantine_trips: "nhat_huy__silver_trips_quarantine"
     gold:
       name: "nyc_taxi_gold"
       tables:
@@ -55,6 +58,6 @@ glue_catalog:
       name: "nyc_taxi_sandbox"
 
 athena:
-  workgroup: "primary"
+  workgroup: "phase3_dev"
   catalog: "AwsDataCatalog"
-  output_location: "s3://nyc-taxi-data-platform-central-2026/athena-results/"
+  output_location: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/artifacts/athena-results/"

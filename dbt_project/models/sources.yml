@@ -1,0 +1,14 @@
+version: 2
+
+sources:
+  - name: raw
+    database: AwsDataCatalog
+    schema: nyc_taxi_raw
+    tables:
+      - name: yellow_taxi_raw
+      - name: taxi_zone_lookup
+        columns:
+          - name: locationid
+            data_tests:
+              - not_null
+              - unique
