@@ -62,7 +62,17 @@ def run_command(args: list[str], stage: str, batch_id: str, airflow_run_id: str)
         ),
         flush=True,
     )
-    completed = subprocess.run(args, cwd=REPO_ROOT, check=False)
+    # Preserve live stdout (dbt progress) while collecting stderr so failures in
+    # child scripts are visible in the Airflow task log.
+    completed = subprocess.run(
+        args,
+        cwd=REPO_ROOT,
+        check=False,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if completed.stderr:
+        print(completed.stderr.rstrip(), file=sys.stderr, flush=True)
     print(
         json.dumps(
             {

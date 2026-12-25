@@ -12,6 +12,7 @@ from typing import Any
 import boto3
 import pendulum
 import yaml
+from botocore.exceptions import ClientError
 from airflow import DAG
 from airflow.models.param import Param
 from airflow.operators.python import PythonOperator
@@ -176,6 +177,28 @@ def ensure_m1_inventory(**_: Any) -> dict[str, str]:
     if manifest_path.is_file():
         print(f"M1 manifest already exists; inventory step is idempotently skipped: {manifest_path}")
         return {"manifest_path": str(manifest_path), "action": "reused_existing"}
+
+    config = load_config(Path(values["config_path"]))
+    manifest_key = (
+        f"{config['sandbox_prefix']}/artifacts/manifests/m1/"
+        f"batch_id={values['batch_id']}/M1_landing_manifest.json"
+    )
+    s3 = boto3.Session(region_name=config["region"]).client("s3")
+    try:
+        existing = s3.get_object(Bucket=config["bucket"], Key=manifest_key)
+    except ClientError as exc:
+        error_code = exc.response.get("Error", {}).get("Code")
+        if error_code not in {"NoSuchKey", "404", "NotFound"}:
+            raise
+    else:
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_path.write_bytes(existing["Body"].read())
+        print(
+            "Reused the already-published M1 manifest from "
+            f"s3://{config['bucket']}/{manifest_key}"
+        )
+        return {"manifest_path": str(manifest_path), "action": "downloaded_published"}
+
     run_command(
         [
             sys.executable,
