@@ -72,6 +72,13 @@ class Phase3StateStore:
             WHERE phase3_batch_state.lock_owner IS NULL
                OR phase3_batch_state.lock_expires_at < CURRENT_TIMESTAMP
                OR phase3_batch_state.lock_owner = EXCLUDED.lock_owner
+               OR EXISTS (
+                    SELECT 1
+                    FROM dag_run AS owner_run
+                    WHERE owner_run.dag_id = 'phase3_silver_batch'
+                      AND owner_run.run_id = phase3_batch_state.lock_owner
+                      AND owner_run.state IN ('failed', 'success')
+               )
             RETURNING checkpoint_source_version,
                       checkpoint_rules_version,
                       last_published_run_id
@@ -88,8 +95,24 @@ class Phase3StateStore:
                 },
             ).mappings().first()
         if row is None:
+            with self.engine.connect() as connection:
+                current_lock = connection.execute(
+                    text(
+                        "SELECT lock_owner, lock_expires_at, status "
+                        "FROM phase3_batch_state "
+                        "WHERE dataset_id = :dataset_id "
+                        "AND logical_batch_id = :logical_batch_id"
+                    ),
+                    {
+                        "dataset_id": dataset_id,
+                        "logical_batch_id": logical_batch_id,
+                    },
+                ).mappings().first()
             raise BatchLockUnavailable(
-                f"Another run holds the lock for {dataset_id}/{logical_batch_id}"
+                f"Another active run holds the lock for {dataset_id}/{logical_batch_id}: "
+                f"owner={current_lock['lock_owner'] if current_lock else 'unknown'}, "
+                f"expires_at={current_lock['lock_expires_at'] if current_lock else 'unknown'}, "
+                f"status={current_lock['status'] if current_lock else 'unknown'}"
             )
         return dict(row)
 

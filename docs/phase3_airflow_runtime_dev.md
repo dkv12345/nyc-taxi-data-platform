@@ -26,7 +26,7 @@ Each task retries up to two times. A task failure callback releases the lock for
 
 ## Lock and checkpoint
 
-The DAG stores one row per `(dataset_id, logical_batch_id)` in the Airflow PostgreSQL database's `phase3_batch_state` table. Lock acquisition is an atomic PostgreSQL upsert with a five-hour lease. The Airflow task has a four-hour timeout. A failed task releases its lock and leaves the last successful checkpoint unchanged. A successful M4 write is followed by an atomic checkpoint update containing source version, rules version, and run ID.
+The DAG stores one row per `(dataset_id, logical_batch_id)` in the Airflow PostgreSQL database's `phase3_batch_state` table. Lock acquisition is an atomic PostgreSQL upsert with a five-hour lease. It can reclaim a lock when the owning Airflow DAG run is already terminal (`failed` or `success`); it never takes a lock from a run still marked active. The Airflow task has a four-hour timeout. A failed task releases its lock and leaves the last successful checkpoint unchanged. A successful M4 write is followed by an atomic checkpoint update containing source version, rules version, and run ID.
 
 This DEV implementation shares Airflow's metadata PostgreSQL service. Production should decide whether orchestration state belongs in a separate database or DynamoDB and should add lease renewal if task duration can exceed the configured lease.
 
