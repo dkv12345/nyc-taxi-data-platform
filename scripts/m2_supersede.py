@@ -149,12 +149,23 @@ def run(config_path: str) -> str:
     record["manifest_key"] = key
     payload = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
     try:
+        s3.head_object(Bucket=config["bucket"], Key=key)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code")
+        if code not in {"NoSuchKey", "404", "NotFound"}:
+            raise RuntimeError(
+                f"Could not check supersession record at s3://{config['bucket']}/{key}"
+            ) from exc
+    else:
+        raise FileExistsError(
+            f"Refusing to overwrite existing supersession record at s3://{config['bucket']}/{key}"
+        )
+    try:
         s3.put_object(
             Bucket=config["bucket"],
             Key=key,
             Body=payload.encode("utf-8"),
             ContentType="application/json",
-            IfNoneMatch="*",
         )
     except ClientError as exc:
         raise RuntimeError(

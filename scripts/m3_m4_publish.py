@@ -56,18 +56,13 @@ def put_immutable(
 ) -> str:
     encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     try:
-        s3.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=encoded,
-            ContentType="application/json",
-            IfNoneMatch="*",
-        )
+        existing = s3.get_object(Bucket=bucket, Key=key)
     except ClientError as exc:
         code = exc.response.get("Error", {}).get("Code")
-        if code not in {"PreconditionFailed", "ConditionalRequestConflict"}:
+        if code not in {"NoSuchKey", "404", "NotFound"}:
             raise
-        existing = s3.get_object(Bucket=bucket, Key=key)
+        s3.put_object(Bucket=bucket, Key=key, Body=encoded, ContentType="application/json")
+    else:
         old = json.loads(existing["Body"].read().decode("utf-8"))
         identity_fields = (
             "manifest_type",

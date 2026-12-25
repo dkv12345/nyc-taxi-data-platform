@@ -680,7 +680,6 @@ def run_inventory(args: argparse.Namespace) -> Path:
                 Key=key,
                 Body=payload.encode("utf-8"),
                 ContentType="application/json",
-                IfNoneMatch="*",
             )
         except ClientError as exc:
             code = exc.response.get("Error", {}).get("Code")

@@ -538,16 +538,44 @@ def main(argv: list[str] | None = None) -> int:
     )
     key = manifest["manifest_key"]
     try:
-        s3.put_object(
-            Bucket=config["bucket"],
-            Key=key,
-            Body=payload.encode("utf-8"),
-            ContentType="application/json",
-            IfNoneMatch="*",
-        )
+        existing = s3.get_object(Bucket=config["bucket"], Key=key)
     except ClientError as exc:
-        raise RuntimeError(f"Could not publish M2 manifest to s3://{config['bucket']}/{key}") from exc
-    print(f"M2 manifest published: s3://{config['bucket']}/{key}")
+        code = exc.response.get("Error", {}).get("Code")
+        if code not in {"NoSuchKey", "404", "NotFound"}:
+            raise RuntimeError(
+                f"Could not check M2 manifest at s3://{config['bucket']}/{key}"
+            ) from exc
+        try:
+            s3.put_object(
+                Bucket=config["bucket"],
+                Key=key,
+                Body=payload.encode("utf-8"),
+                ContentType="application/json",
+            )
+        except ClientError as put_error:
+            raise RuntimeError(
+                f"Could not publish M2 manifest to s3://{config['bucket']}/{key}"
+            ) from put_error
+        print(f"M2 manifest published: s3://{config['bucket']}/{key}")
+    else:
+        existing_manifest = json.loads(existing["Body"].read().decode("utf-8"))
+        immutable_fields = (
+            "manifest_type",
+            "batch_id",
+            "source_month",
+            "pipeline_run_id",
+            "source_sha256",
+            "zone_lookup_sha256",
+            "status",
+        )
+        if any(
+            existing_manifest.get(field) != manifest.get(field)
+            for field in immutable_fields
+        ):
+            raise RuntimeError(
+                f"Existing M2 manifest conflicts with this run: s3://{config['bucket']}/{key}"
+            )
+        print(f"Matching M2 manifest already published: s3://{config['bucket']}/{key}")
     if manifest["status"] == "SUCCESS" or args.failure_reason is not None:
         return 0
     return 1
