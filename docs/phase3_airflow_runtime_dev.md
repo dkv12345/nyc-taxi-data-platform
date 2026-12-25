@@ -34,7 +34,7 @@ The existing PowerShell batch runner also emits M3/M4, but it does not use this 
 
 ## M3/M4 semantics and current limitation
 
-M3 records passing gate, 31 passing tests, zero reconciliation variance, source/rules versions, and canonical Silver locations. M4 records that those validated rows are present in the canonical Hive tables and then the DAG advances the checkpoint.
+M3 records a `PASS` or policy-allowed `WARNING` gate under the DEV thresholds, 31 passing tests, zero reconciliation variance, source/rules versions, and canonical Silver locations. A `BLOCK` or `INVALID_INPUT` gate cannot publish M3/M4. M4 records that those validated rows are present in the canonical Hive tables and then the DAG advances the checkpoint.
 
 The current dbt Hive models append directly to canonical table locations before post-write tests run. `candidate_isolated` and `atomic_pointer_swap` are therefore explicitly false in M3/M4. These manifests are truthful DEV validation/publication evidence; they do not provide the candidate isolation or atomic publish pointer described as a target in TR-014. BI can observe rows before M2/M3 validation finishes. Closing that TR-014 requirement needs a separate storage and consumer design decision.
 

@@ -34,8 +34,8 @@ def validate_m2(manifest: dict[str, Any]) -> None:
         raise ValueError("Input is not an M2 Silver execution manifest")
     if manifest.get("status") != "SUCCESS":
         raise ValueError("M3/M4 require a successful M2 manifest")
-    if manifest.get("gate_status") != "PASS":
-        raise ValueError("M3/M4 require a passing publish gate")
+    if manifest.get("gate_status") not in {"PASS", "WARNING"}:
+        raise ValueError("M3/M4 require a PASS or WARNING publish gate under DEV policy")
     if manifest.get("dbt_test_status") != "PASS":
         raise ValueError("M3/M4 require passing dbt tests")
     statuses = manifest.get("dbt_test_statuses", [])
