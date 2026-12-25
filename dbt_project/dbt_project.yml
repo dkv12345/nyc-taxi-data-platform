@@ -25,4 +25,4 @@ models:
       +table_type: hive
       +format: parquet
       +incremental_strategy: append
-      +on_schema_change: fail
+      +on_schema_change: append_new_columns

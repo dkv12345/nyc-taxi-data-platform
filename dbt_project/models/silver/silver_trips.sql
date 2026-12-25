@@ -33,7 +33,7 @@
     format='parquet',
     incremental_strategy='append',
     partitioned_by=['pickup_date'],
-    on_schema_change='fail'
+    on_schema_change='append_new_columns'
 ) }}
 
 select

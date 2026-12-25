@@ -33,7 +33,7 @@
     format='parquet',
     incremental_strategy='append',
     partitioned_by=['source_file_month'],
-    on_schema_change='fail'
+    on_schema_change='append_new_columns'
 ) }}
 
 with disposed as (
