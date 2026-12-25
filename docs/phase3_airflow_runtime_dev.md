@@ -43,3 +43,24 @@ The current dbt Hive models append directly to canonical table locations before 
 `infra/docker-compose.yml` mounts `scripts/`, `dbt_project/`, and `configs/`. The Airflow container expects `configs/phase3_m1.yaml` at `/opt/airflow/configs/phase3_m1.yaml`, `dbt_project/profiles.yml` at `/opt/airflow/dbt_project/profiles.yml`, and AWS credentials from the runtime credential chain. On EC2, use the instance profile; do not put AWS access keys in `.env`.
 
 The DAG is manual (`schedule=None`) to avoid replaying this historical DEV dataset on a timer. A future daily schedule should supply a New York-local logical date and derive the half-open batch window from that date. Failure callback logs a structured event; it sends an SNS message only when `PHASE3_ALERT_TOPIC_ARN` is configured and the runtime role is allowed to publish to that topic.
+
+## Sequential May daily backfill
+
+The `phase3_may_daily_backfill` DAG is a resumable coordinator for `daily_2025-05-02` through `daily_2025-05-31`. It first runs the test that requires the old `hist_2025-05` batch to be absent from both Silver tables, then checks that `daily_2025-05-01` is `PUBLISHED` in `phase3_batch_state`.
+
+Each day has a `check_batch_DD` branch and a `trigger_batch_DD` task. The trigger task starts `phase3_silver_batch` with that day's batch ID and waits for its DAG run to finish, polling every 10 seconds. It succeeds only when the child DAG run succeeds. The next day is downstream of the current day's join, so one failure stops later batches. A day already marked `PUBLISHED` is skipped, which allows a new coordinator run to resume after completed days.
+
+Trigger the coordinator once from Airflow UI with no configuration, or use:
+
+```bash
+sudo docker compose exec -T airflow-scheduler airflow dags unpause phase3_may_daily_backfill
+sudo docker compose exec -T airflow-scheduler airflow dags trigger phase3_may_daily_backfill
+```
+
+Monitor the parent run in the DAG Graph view. The per-day `trigger_batch_DD` task stays running while its child batch runs and becomes success only after the child succeeds. CLI status is available with:
+
+```bash
+sudo docker compose exec -T airflow-scheduler airflow dags list-runs -d phase3_may_daily_backfill
+```
+
+The parent run survives an SSM terminal disconnect because the scheduler owns execution. If a daily child fails, inspect that child's DAG run and logs before triggering a fresh coordinator run; published days are skipped automatically.
