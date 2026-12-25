@@ -31,6 +31,10 @@ silver_flags:
     condition: "do_location_id IN (264, 265)"
   - name: "is_special_zone"
     condition: "pickup or dropoff is a valid special location"
+  - name: "is_zero_passenger"
+    condition: "passenger_count = 0"
+  - name: "is_five_null_columns"
+    condition: "passenger_count, rate_code_id, store_and_fwd_flag, congestion_surcharge, and airport_fee are all NULL"
 
 implementation:
   model: "int_trips_dq"

@@ -31,6 +31,14 @@ eligibility_flags:
     condition:
       - "is_tip_eligible"
       - "payment_type = 1"
+  - name: "is_card_tip_rate_eligible"
+    condition:
+      - "is_card_tip_eligible"
+      - "extra IS NOT NULL AND (fare_amount + extra) > 0"
+  - name: "is_reconciled"
+    condition:
+      - "all 9 fee components and total_amount are NOT NULL"
+      - "abs(sum_of_9_components - total_amount) <= 0.01"
   - name: "has_negative_amount"
     condition:
       - "any fare, extra, tax, tip, toll, surcharge, fee, or total amount < 0"
@@ -39,4 +47,4 @@ eligibility_flags:
 implementation:
   model: "int_trips_dq"
   source_amounts_remain_unrounded: true
-  component_sum_reconciliation: "deferred; requires approved fee-component contract"
+  component_sum_reconciliation: "enabled via is_reconciled (<= 0.01 USD tolerance)"

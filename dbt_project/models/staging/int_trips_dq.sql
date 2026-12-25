@@ -341,6 +341,14 @@ domain_flags as (
             as is_special_pickup_zone,
         coalesce(do_location_id in (264, 265), false)
             as is_special_dropoff_zone,
+        coalesce(passenger_count = 0, false) as is_zero_passenger,
+        (
+            passenger_count is null
+            and rate_code_id is null
+            and store_and_fwd_flag is null
+            and congestion_surcharge is null
+            and airport_fee is null
+        ) as is_five_null_columns,
         coalesce(
             fare_amount < 0
             or extra < 0
@@ -392,6 +400,39 @@ final_flags as (
             is_tip_eligible and payment_type = 1,
             false
         ) as is_card_tip_eligible,
+        coalesce(
+            is_tip_eligible
+            and payment_type = 1
+            and extra is not null
+            and (fare_amount + extra) > 0,
+            false
+        ) as is_card_tip_rate_eligible,
+        coalesce(
+            fare_amount is not null
+            and extra is not null
+            and mta_tax is not null
+            and tip_amount is not null
+            and tolls_amount is not null
+            and improvement_surcharge is not null
+            and congestion_surcharge is not null
+            and airport_fee is not null
+            and cbd_congestion_fee is not null
+            and total_amount is not null
+            and abs(
+                (
+                    fare_amount
+                    + extra
+                    + mta_tax
+                    + tip_amount
+                    + tolls_amount
+                    + improvement_surcharge
+                    + congestion_surcharge
+                    + airport_fee
+                    + cbd_congestion_fee
+                ) - total_amount
+            ) <= 0.01,
+            false
+        ) as is_reconciled,
         coalesce(
             is_common_clean
             and not is_distance_outlier

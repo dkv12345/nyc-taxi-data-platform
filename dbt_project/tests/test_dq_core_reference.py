@@ -107,7 +107,14 @@ def classify_core(
 
 
 def financial_eligibility(
-    *, common_clean, payment_type, fare, total, tip
+    *,
+    common_clean,
+    payment_type,
+    fare,
+    total,
+    tip,
+    extra=0,
+    components=None,
 ):
     fare_eligible = (
         common_clean
@@ -119,11 +126,22 @@ def financial_eligibility(
         fare_eligible and total is not None and total >= 0
     )
     tip_eligible = revenue_eligible and tip is not None and tip >= 0
+    card_tip = tip_eligible and payment_type == 1
+    card_tip_rate = card_tip and extra is not None and (fare + extra) > 0
+    reconciled = (
+        components is not None
+        and total is not None
+        and len(components) == 9
+        and all(value is not None for value in components)
+        and abs(sum(components) - total) <= 0.01
+    )
     return {
         "fare": fare_eligible,
         "revenue": revenue_eligible,
         "tip": tip_eligible,
-        "card_tip": tip_eligible and payment_type == 1,
+        "card_tip": card_tip,
+        "card_tip_rate": card_tip_rate,
+        "reconciled": reconciled,
     }
 
 
@@ -301,7 +319,21 @@ def test_financial_ineligibility_does_not_change_core_classification():
         "revenue": False,
         "tip": False,
         "card_tip": False,
+        "card_tip_rate": False,
+        "reconciled": False,
     }
+
+    reconciled_case = financial_eligibility(
+        common_clean=True,
+        payment_type=1,
+        fare=10.0,
+        extra=1.0,
+        tip=2.0,
+        total=15.8,
+        components=[10.0, 1.0, 0.5, 2.0, 0.0, 0.3, 2.0, 0.0, 0.0],
+    )
+    assert reconciled_case["card_tip_rate"] is True
+    assert reconciled_case["reconciled"] is True
 
 
 def test_performance_thresholds_are_strict_and_do_not_change_core_status():
