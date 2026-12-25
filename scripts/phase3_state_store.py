@@ -79,6 +79,25 @@ class Phase3StateStore:
                       AND owner_run.run_id = phase3_batch_state.lock_owner
                       AND owner_run.state IN ('failed', 'success')
                )
+               OR (
+                    phase3_batch_state.lock_owner IS NOT NULL
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM dag_run AS owner_run
+                        WHERE owner_run.dag_id = 'phase3_silver_batch'
+                          AND owner_run.run_id = phase3_batch_state.lock_owner
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1
+                        FROM task_instance AS owner_task
+                        WHERE owner_task.dag_id = 'phase3_silver_batch'
+                          AND owner_task.run_id = phase3_batch_state.lock_owner
+                          AND owner_task.state IN (
+                              'queued', 'scheduled', 'running', 'up_for_retry',
+                              'up_for_reschedule', 'deferred', 'restarting'
+                          )
+                    )
+               )
             RETURNING checkpoint_source_version,
                       checkpoint_rules_version,
                       last_published_run_id

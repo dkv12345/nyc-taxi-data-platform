@@ -62,17 +62,21 @@ def run_command(args: list[str], stage: str, batch_id: str, airflow_run_id: str)
         ),
         flush=True,
     )
-    # Preserve live stdout (dbt progress) while collecting stderr so failures in
-    # child scripts are visible in the Airflow task log.
-    completed = subprocess.run(
+    # Stream both dbt output and child-script errors into the Airflow task log.
+    # Merging the pipes avoids a deadlock if a child writes heavily to stderr.
+    process = subprocess.Popen(
         args,
         cwd=REPO_ROOT,
-        check=False,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
+        bufsize=1,
     )
-    if completed.stderr:
-        print(completed.stderr.rstrip(), file=sys.stderr, flush=True)
+    if process.stdout is None:
+        raise RuntimeError(f"Could not capture output for {stage}")
+    for line in process.stdout:
+        print(line.rstrip(), flush=True)
+    exit_code = process.wait()
     print(
         json.dumps(
             {
@@ -80,15 +84,15 @@ def run_command(args: list[str], stage: str, batch_id: str, airflow_run_id: str)
                 "logical_batch_id": batch_id,
                 "airflow_run_id": airflow_run_id,
                 "event": "command_complete",
-                "result": "SUCCESS" if completed.returncode == 0 else "FAILED",
+                "result": "SUCCESS" if exit_code == 0 else "FAILED",
                 "duration_seconds": round(time.monotonic() - started, 3),
-                "exit_code": completed.returncode,
+                "exit_code": exit_code,
             }
         ),
         flush=True,
     )
-    if completed.returncode != 0:
-        raise RuntimeError(f"{stage} failed with exit code {completed.returncode}")
+    if exit_code != 0:
+        raise RuntimeError(f"{stage} failed with exit code {exit_code}")
 
 
 def dbt_command() -> str:
