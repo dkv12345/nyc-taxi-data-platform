@@ -6,7 +6,23 @@ The `phase3_silver_batch` DAG is a manual DEV entry point for one historical or 
 - `hist_2025-04` with `2025-04`
 - `daily_2025-05-04` with `2025-05`
 
-The task runs M1 inventory when its local manifest is missing, builds the DQ views and publish gate, runs Silver, requires all 31 dbt tests to pass, publishes M2, then writes M3 and M4 evidence. Airflow retries the batch task up to two times. dbt batch idempotency checks include source checksum, zone checksum, DQ rule version, and schema version.
+The DAG exposes the work as separate Airflow tasks so each phase has its own status and log:
+
+1. `validate_batch_request` validates the batch ID, month, scope, and runtime config.
+2. `acquire_batch_lock` takes the PostgreSQL lock for this dataset and logical batch.
+3. `ensure_m1_inventory` reuses an existing local M1 manifest or runs M1 inventory and publishes it.
+4. `validate_m1_and_resolve_checksums` checks M1 identity/status and gets the source and zone checksums.
+5. `build_dq_and_publish_gate` builds `int_trips_dq` and `int_publish_gate`.
+6. `test_publish_gate` checks the publish gate before Silver writes.
+7. `build_silver_models` builds `silver_trips` and `silver_trips_quarantine`.
+8. `test_source_and_bronze_contracts`, `test_dq_and_gate_contracts`, and `test_silver_and_reconciliation_contracts` run the dbt test groups in sequence.
+9. `aggregate_and_validate_dbt_tests` combines the three dbt result files and requires exactly 31 passing tests.
+10. `publish_m2_reconciliation` checks counts and reconciliation in Athena, then publishes M2.
+11. `publish_m3_validation` publishes M3 validation evidence.
+12. `publish_m4_publication_record` publishes the M4 record.
+13. `advance_batch_checkpoint` records the successful source/rules versions and releases the lock.
+
+Each task retries up to two times. A task failure callback releases the lock for that Airflow run; the checkpoint only advances after M4 succeeds. dbt test tasks run sequentially because dbt writes to a shared `target/run_results.json` path. dbt batch idempotency checks include source checksum, zone checksum, DQ rule version, and schema version.
 
 ## Lock and checkpoint
 

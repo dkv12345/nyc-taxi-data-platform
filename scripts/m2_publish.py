@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -196,22 +197,30 @@ def collect_m2(
     test_results = json.loads(dbt_test_results_path.read_text(encoding="utf-8"))
     statuses = [item.get("status") for item in test_results.get("results", [])]
     tests_passed = bool(statuses) and all(status == "pass" for status in statuses)
-    git_commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    git_dirty = bool(
-        subprocess.run(
-            ["git", "status", "--porcelain"],
+    git_commit: str | None = os.environ.get("CODE_COMMIT")
+    git_dirty: bool | None = None
+    try:
+        commit_result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
             cwd=REPO_ROOT,
-            check=True,
+            check=False,
             capture_output=True,
             text=True,
-        ).stdout.strip()
-    )
+        )
+        if commit_result.returncode == 0:
+            git_commit = commit_result.stdout.strip()
+            status_result = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=REPO_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            git_dirty = bool(status_result.stdout.strip())
+    except OSError:
+        # Git metadata is optional in the Airflow image; a configured CODE_COMMIT
+        # still records the deployed revision when the runtime has no Git checkout.
+        pass
 
     session = boto3.Session(region_name=config["region"])
     sts = session.client("sts", config=AWS_CLIENT_CONFIG)

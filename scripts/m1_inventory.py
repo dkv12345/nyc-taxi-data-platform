@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -379,22 +380,29 @@ def execute_athena_query(
     }
 
 
-def _git_state() -> tuple[str, bool]:
-    commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    status = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=REPO_ROOT,
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout
-    return commit, bool(status.strip())
+def _git_state() -> tuple[str | None, bool | None]:
+    """Return Git metadata when available; minimal runtime images may omit Git."""
+    configured_commit = os.environ.get("CODE_COMMIT")
+    try:
+        commit_result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=REPO_ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if commit_result.returncode == 0:
+            status_result = subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=REPO_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            return commit_result.stdout.strip(), bool(status_result.stdout.strip())
+    except OSError:
+        pass
+    return configured_commit, None
 
 
 def _parse_integer(value: str | None, field_name: str) -> int:
@@ -417,8 +425,8 @@ def build_manifest(
     trip_query: dict[str, Any],
     zone_query: dict[str, Any],
     created_at: datetime,
-    code_commit: str,
-    working_tree_dirty: bool,
+    code_commit: str | None,
+    working_tree_dirty: bool | None,
     batch_scope_query: dict[str, Any] | None = None,
     airflow_run_id: str | None = None,
 ) -> dict[str, Any]:

@@ -1,78 +1,427 @@
 from __future__ import annotations
 
-import os
 import json
+import os
+import re
+import shutil
+import sys
 from datetime import timedelta
+from pathlib import Path
+from typing import Any
 
 import boto3
 import pendulum
+import yaml
 from airflow import DAG
 from airflow.models.param import Param
 from airflow.operators.python import PythonOperator
 
-from phase3_batch_runner import run_batch
+from phase3_batch_runner import (
+    DBT_PROJECT,
+    M1_SCRIPT,
+    M2_SCRIPT,
+    dbt_command,
+    dbt_common_arguments,
+    log_event,
+    manifest_checksums,
+    read_successful_m1,
+    REPO_ROOT,
+    run_command,
+)
 from phase3_state_store import Phase3StateStore
+from m1_inventory import batch_scope, load_config, validate_batch_id
+from m3_m4_publish import publish_m3, publish_m4
 
 
-def notify_failure(context):
+TEST_GROUPS = {
+    "source_and_bronze_contracts": [
+        "source:raw",
+        "bronze_yellow_trips",
+        "bronze_taxi_zones",
+    ],
+    "dq_and_gate_contracts": [
+        "int_trips_dq_contract",
+        "int_publish_gate_no_block",
+    ],
+    "silver_and_reconciliation_contracts": [
+        "silver_trips",
+        "silver_trips_quarantine",
+        "silver_batch_reconciliation",
+        "silver_disposition_contract",
+        "silver_manifest_metadata",
+        "silver_trip_id_unique",
+    ],
+}
+
+
+def _context() -> dict[str, Any]:
+    from airflow.operators.python import get_current_context
+
+    return get_current_context()
+
+
+def _params() -> dict[str, str]:
+    params = _context()["params"]
+    return {
+        "dataset_id": str(params.get("dataset_id", "tlc_yellow")),
+        "batch_id": str(params["batch_id"]),
+        "source_month": str(params["source_month"]),
+        "airflow_run_id": str(_context()["run_id"]),
+    }
+
+
+def _config_path() -> Path:
+    return Path(
+        os.environ.get(
+            "PHASE3_CONFIG_PATH",
+            str(REPO_ROOT / "configs" / "phase3_m1.yaml"),
+        )
+    ).resolve()
+
+
+def _manifest_path(batch_id: str) -> Path:
+    return DBT_PROJECT / "target" / "m1" / f"batch_id={batch_id}" / "M1_landing_manifest.json"
+
+
+def _metadata() -> dict[str, Any]:
+    return _context()["ti"].xcom_pull(task_ids="validate_batch_request")
+
+
+def _prepared() -> dict[str, Any]:
+    return _context()["ti"].xcom_pull(task_ids="validate_m1_and_resolve_checksums")
+
+
+def _dbt_common() -> list[str]:
+    return dbt_common_arguments(_prepared()["vars_yaml"])
+
+
+def _safe_run_folder(run_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]", "_", run_id)[:180]
+
+
+def notify_failure(context: dict[str, Any]) -> None:
     topic_arn = os.environ.get("PHASE3_ALERT_TOPIC_ARN")
+    params = context.get("params", {})
+    batch_id = str(params.get("batch_id", "unknown"))
+    dataset_id = str(params.get("dataset_id", "tlc_yellow"))
+    airflow_run_id = str(context.get("run_id", "unknown"))
     event = {
         "environment": os.environ.get("ENVIRONMENT", "dev"),
-        "dataset_id": str(context.get("params", {}).get("dataset_id", "tlc_yellow")),
-        "logical_batch_id": str(context.get("params", {}).get("batch_id", "unknown")),
-        "airflow_run_id": str(context.get("run_id", "unknown")),
-        "dag_id": str(context.get("dag", {}).dag_id if context.get("dag") else "unknown"),
+        "dataset_id": dataset_id,
+        "logical_batch_id": batch_id,
+        "airflow_run_id": airflow_run_id,
+        "dag_id": str(context.get("dag").dag_id if context.get("dag") else "unknown"),
         "task_id": str(context.get("task_instance").task_id if context.get("task_instance") else "unknown"),
         "result": "FAILED",
         "error": str(context.get("exception", "task failed"))[:2000],
     }
     print(json.dumps(event, sort_keys=True), flush=True)
+    # Each failed task releases only its own run's lock. The update is harmless
+    # when lock acquisition failed or a later retry already completed the batch.
+    try:
+        store = Phase3StateStore(os.environ["PHASE3_STATE_DB_CONN"])
+        try:
+            store.release_failed(dataset_id, batch_id, airflow_run_id, event["error"])
+        finally:
+            store.close()
+    except Exception as release_error:  # noqa: BLE001 - preserve original task failure
+        print(f"Could not release Phase 3 batch lock: {release_error}", flush=True)
     if topic_arn:
         boto3.client("sns", region_name=os.environ.get("AWS_DEFAULT_REGION", "ap-southeast-1")).publish(
             TopicArn=topic_arn,
-            Subject=f"Phase 3 failed: {event['logical_batch_id']}",
+            Subject=f"Phase 3 failed: {batch_id}",
             Message=json.dumps(event, sort_keys=True),
         )
 
 
-def execute_phase3_batch(**context):
-    params = context["params"]
-    batch_id = str(params["batch_id"])
-    source_month = str(params["source_month"])
-    dataset_id = str(params.get("dataset_id", "tlc_yellow"))
-    airflow_run_id = str(context["run_id"])
+def validate_batch_request(**_: Any) -> dict[str, Any]:
+    values = _params()
+    validate_batch_id(values["batch_id"], values["source_month"])
+    scope = batch_scope(values["batch_id"], values["source_month"])
+    config_path = _config_path()
+    if not config_path.is_file():
+        raise FileNotFoundError(f"Phase 3 config is missing: {config_path}")
+    config = load_config(config_path)
+    result = {**values, "scope": scope, "config_path": str(config_path)}
+    log_event(
+        environment=os.environ.get("ENVIRONMENT", "dev"),
+        batch_id=values["batch_id"],
+        airflow_run_id=values["airflow_run_id"],
+        stage="validate_batch_request",
+        result="SUCCESS",
+        source_month=values["source_month"],
+        rules_version=config["dq_rule_version"],
+        batch_start=scope["start"],
+        batch_end=scope["end"],
+    )
+    return result
+
+
+def acquire_batch_lock(**_: Any) -> dict[str, Any]:
+    values = _metadata()
     store = Phase3StateStore(os.environ["PHASE3_STATE_DB_CONN"])
-    lock_acquired = False
     try:
-        store.acquire(dataset_id, batch_id, airflow_run_id)
-        lock_acquired = True
-        result = run_batch(
-            batch_id=batch_id,
-            source_month=source_month,
-            airflow_run_id=airflow_run_id,
+        checkpoint = store.acquire(
+            values["dataset_id"], values["batch_id"], values["airflow_run_id"]
         )
-        store.mark_published(
-            dataset_id=dataset_id,
-            logical_batch_id=batch_id,
-            owner=airflow_run_id,
-            source_version=result["source_version"],
-            rules_version=result["rules_version"],
-            run_id=result["run_id"],
-        )
-        return result
-    except Exception as exc:
-        if lock_acquired:
-            store.release_failed(dataset_id, batch_id, airflow_run_id, str(exc))
-        raise
     finally:
         store.close()
+    print(json.dumps({"stage": "acquire_batch_lock", "result": "SUCCESS", **checkpoint}, sort_keys=True))
+    return checkpoint
+
+
+def ensure_m1_inventory(**_: Any) -> dict[str, str]:
+    values = _metadata()
+    manifest_path = _manifest_path(values["batch_id"])
+    if manifest_path.is_file():
+        print(f"M1 manifest already exists; inventory step is idempotently skipped: {manifest_path}")
+        return {"manifest_path": str(manifest_path), "action": "reused_existing"}
+    run_command(
+        [
+            sys.executable,
+            str(M1_SCRIPT),
+            "--config",
+            values["config_path"],
+            "--batch-id",
+            values["batch_id"],
+            "--source-month",
+            values["source_month"],
+            "--airflow-run-id",
+            values["airflow_run_id"],
+            "--publish",
+        ],
+        "m1_inventory",
+        values["batch_id"],
+        values["airflow_run_id"],
+    )
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"M1 completed without creating {manifest_path}")
+    return {"manifest_path": str(manifest_path), "action": "created"}
+
+
+def validate_m1_and_resolve_checksums(**_: Any) -> dict[str, Any]:
+    values = _metadata()
+    manifest = read_successful_m1(values["batch_id"], values["source_month"])
+    source_checksum, zone_checksum = manifest_checksums(manifest, values["source_month"])
+    scope = values["scope"]
+    vars_dict: dict[str, Any] = {
+        "source_month": values["source_month"],
+        "batch_id": values["batch_id"],
+        "source_checksum": source_checksum,
+        "zone_lookup_checksum": zone_checksum,
+    }
+    if values["batch_id"].startswith("daily_"):
+        vars_dict.update(
+            {
+                "batch_start": f"{scope['start']} 00:00:00",
+                "batch_end": f"{scope['end']} 00:00:00",
+                "include_unassigned_records": bool(scope["include_unassigned"]),
+            }
+        )
+    return {
+        "source_checksum": source_checksum,
+        "zone_checksum": zone_checksum,
+        "vars_yaml": yaml.safe_dump(vars_dict, default_flow_style=True, sort_keys=False).strip(),
+        "rules_version": load_config(Path(values["config_path"]))["dq_rule_version"],
+    }
+
+
+def build_dq_and_publish_gate(**_: Any) -> None:
+    values = _metadata()
+    run_command(
+        [dbt_command(), "run", *_dbt_common(), "--select", "int_trips_dq", "int_publish_gate"],
+        "dq_and_gate_build",
+        values["batch_id"],
+        values["airflow_run_id"],
+    )
+
+
+def test_publish_gate(**_: Any) -> None:
+    values = _metadata()
+    run_command(
+        [dbt_command(), "test", *_dbt_common(), "--select", "int_publish_gate_no_block"],
+        "publish_gate_test",
+        values["batch_id"],
+        values["airflow_run_id"],
+    )
+
+
+def build_silver_models(**_: Any) -> dict[str, str]:
+    values = _metadata()
+    run_command(
+        [dbt_command(), "run", *_dbt_common(), "--select", "silver_trips", "silver_trips_quarantine"],
+        "silver_build",
+        values["batch_id"],
+        values["airflow_run_id"],
+    )
+    results_path = DBT_PROJECT / "target" / "run_results.json"
+    results = json.loads(results_path.read_text(encoding="utf-8"))
+    dbt_run_id = str(results.get("metadata", {}).get("invocation_id", ""))
+    if not dbt_run_id:
+        raise RuntimeError("Silver dbt run_results.json has no invocation_id")
+    return {"dbt_run_id": dbt_run_id}
+
+
+def run_dbt_test_group(group_name: str, selectors: list[str]) -> dict[str, str]:
+    values = _metadata()
+    run_command(
+        [
+            dbt_command(),
+            "test",
+            *_dbt_common(),
+            "--select",
+            *selectors,
+            "--exclude",
+            "phase3_daily_may_superseded_batch_absent",
+        ],
+        f"dbt_tests_{group_name}",
+        values["batch_id"],
+        values["airflow_run_id"],
+    )
+    source_path = DBT_PROJECT / "target" / "run_results.json"
+    run_folder = DBT_PROJECT / "target" / "airflow_test_results" / _safe_run_folder(values["airflow_run_id"])
+    run_folder.mkdir(parents=True, exist_ok=True)
+    result_path = run_folder / f"{group_name}.json"
+    shutil.copyfile(source_path, result_path)
+    return {"result_path": str(result_path), "group_name": group_name}
+
+
+def test_source_and_bronze_contracts(**_: Any) -> dict[str, str]:
+    return run_dbt_test_group("source_and_bronze_contracts", TEST_GROUPS["source_and_bronze_contracts"])
+
+
+def test_dq_and_gate_contracts(**_: Any) -> dict[str, str]:
+    return run_dbt_test_group("dq_and_gate_contracts", TEST_GROUPS["dq_and_gate_contracts"])
+
+
+def test_silver_and_reconciliation_contracts(**_: Any) -> dict[str, str]:
+    return run_dbt_test_group(
+        "silver_and_reconciliation_contracts",
+        TEST_GROUPS["silver_and_reconciliation_contracts"],
+    )
+
+
+def aggregate_and_validate_dbt_tests(**_: Any) -> dict[str, str]:
+    ti = _context()["ti"]
+    group_task_ids = [
+        "test_source_and_bronze_contracts",
+        "test_dq_and_gate_contracts",
+        "test_silver_and_reconciliation_contracts",
+    ]
+    results: list[dict[str, Any]] = []
+    last_metadata: dict[str, Any] = {}
+    for task_id in group_task_ids:
+        payload = ti.xcom_pull(task_ids=task_id)
+        if not payload:
+            raise RuntimeError(f"No dbt test result recorded for {task_id}")
+        document = json.loads(Path(payload["result_path"]).read_text(encoding="utf-8"))
+        results.extend(document.get("results", []))
+        last_metadata = document.get("metadata", {})
+    statuses = [item.get("status") for item in results]
+    if len(statuses) != 31 or any(status != "pass" for status in statuses):
+        raise RuntimeError(f"Expected 31 passing dbt tests, got {len(statuses)} results: {statuses}")
+    combined_path = (
+        DBT_PROJECT
+        / "target"
+        / "airflow_test_results"
+        / _safe_run_folder(_metadata()["airflow_run_id"])
+        / "combined_run_results.json"
+    )
+    combined_path.write_text(
+        json.dumps({"metadata": last_metadata, "results": results}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Validated and combined {len(statuses)} passing tests: {combined_path}")
+    return {"combined_results_path": str(combined_path), "test_count": str(len(statuses))}
+
+
+def publish_m2_reconciliation(**_: Any) -> dict[str, str]:
+    values = _metadata()
+    prepared = _prepared()
+    silver = _context()["ti"].xcom_pull(task_ids="build_silver_models")
+    tests = _context()["ti"].xcom_pull(task_ids="aggregate_and_validate_dbt_tests")
+    run_command(
+        [
+            sys.executable,
+            str(M2_SCRIPT),
+            "--config",
+            values["config_path"],
+            "--batch-id",
+            values["batch_id"],
+            "--source-month",
+            values["source_month"],
+            "--source-checksum",
+            prepared["source_checksum"],
+            "--zone-checksum",
+            prepared["zone_checksum"],
+            "--dbt-run-id",
+            silver["dbt_run_id"],
+            "--airflow-run-id",
+            values["airflow_run_id"],
+            "--dbt-test-results",
+            tests["combined_results_path"],
+        ],
+        "m2_reconciliation",
+        values["batch_id"],
+        values["airflow_run_id"],
+    )
+    m2_path = (
+        DBT_PROJECT
+        / "target"
+        / "m2"
+        / f"batch_id={values['batch_id']}"
+        / f"run_id={silver['dbt_run_id']}"
+        / "M2_silver_manifest.json"
+    )
+    m2 = json.loads(m2_path.read_text(encoding="utf-8"))
+    if m2.get("status") != "SUCCESS":
+        raise RuntimeError(f"M2 did not report SUCCESS: {m2.get('status')}")
+    return {"m2_path": str(m2_path), "dbt_run_id": silver["dbt_run_id"]}
+
+
+def publish_m3_validation(**_: Any) -> dict[str, str]:
+    values = _metadata()
+    m2 = _context()["ti"].xcom_pull(task_ids="publish_m2_reconciliation")
+    result = publish_m3(Path(m2["m2_path"]), values["airflow_run_id"], Path(values["config_path"]))
+    return {"m3_uri": result["m3_uri"], "m3_path": result["m3_path"]}
+
+
+def publish_m4_publication_record(**_: Any) -> dict[str, str]:
+    values = _metadata()
+    m2 = _context()["ti"].xcom_pull(task_ids="publish_m2_reconciliation")
+    m3 = _context()["ti"].xcom_pull(task_ids="publish_m3_validation")
+    return publish_m4(
+        Path(m2["m2_path"]),
+        Path(m3["m3_path"]),
+        values["airflow_run_id"],
+        Path(values["config_path"]),
+    )
+
+
+def advance_batch_checkpoint(**_: Any) -> dict[str, str]:
+    values = _metadata()
+    prepared = _prepared()
+    m4 = _context()["ti"].xcom_pull(task_ids="publish_m4_publication_record")
+    store = Phase3StateStore(os.environ["PHASE3_STATE_DB_CONN"])
+    try:
+        store.mark_published(
+            dataset_id=values["dataset_id"],
+            logical_batch_id=values["batch_id"],
+            owner=values["airflow_run_id"],
+            source_version=prepared["source_checksum"],
+            rules_version=prepared["rules_version"],
+            run_id=m4["run_id"],
+        )
+    finally:
+        store.close()
+    return {"status": "PUBLISHED", "run_id": m4["run_id"]}
 
 
 with DAG(
     dag_id="phase3_silver_batch",
     description=(
-        "Run one historical or daily-simulation Silver batch. DEV Hive output is "
-        "validated and recorded, but candidate publication is not an atomic pointer swap."
+        "Detailed Phase 3 DEV workflow: validate, inventory, build/test Silver, "
+        "reconcile, publish M1-M4 evidence, then advance the checkpoint."
     ),
     start_date=pendulum.datetime(2025, 3, 1, tz="America/New_York"),
     schedule=None,
@@ -99,8 +448,37 @@ with DAG(
     },
     tags=["phase3", "silver", "dev"],
 ) as dag:
-    run_silver = PythonOperator(
-        task_id="run_batch_and_publish_evidence",
-        python_callable=execute_phase3_batch,
-        retries=2,
+    validate = PythonOperator(task_id="validate_batch_request", python_callable=validate_batch_request)
+    lock = PythonOperator(task_id="acquire_batch_lock", python_callable=acquire_batch_lock)
+    inventory = PythonOperator(task_id="ensure_m1_inventory", python_callable=ensure_m1_inventory)
+    m1_checks = PythonOperator(
+        task_id="validate_m1_and_resolve_checksums",
+        python_callable=validate_m1_and_resolve_checksums,
     )
+    dq_build = PythonOperator(task_id="build_dq_and_publish_gate", python_callable=build_dq_and_publish_gate)
+    gate_test = PythonOperator(task_id="test_publish_gate", python_callable=test_publish_gate)
+    silver_build = PythonOperator(task_id="build_silver_models", python_callable=build_silver_models)
+    source_bronze_tests = PythonOperator(
+        task_id="test_source_and_bronze_contracts", python_callable=test_source_and_bronze_contracts
+    )
+    dq_tests = PythonOperator(task_id="test_dq_and_gate_contracts", python_callable=test_dq_and_gate_contracts)
+    silver_tests = PythonOperator(
+        task_id="test_silver_and_reconciliation_contracts",
+        python_callable=test_silver_and_reconciliation_contracts,
+    )
+    test_aggregate = PythonOperator(
+        task_id="aggregate_and_validate_dbt_tests", python_callable=aggregate_and_validate_dbt_tests
+    )
+    m2 = PythonOperator(task_id="publish_m2_reconciliation", python_callable=publish_m2_reconciliation)
+    m3 = PythonOperator(task_id="publish_m3_validation", python_callable=publish_m3_validation)
+    m4 = PythonOperator(
+        task_id="publish_m4_publication_record", python_callable=publish_m4_publication_record
+    )
+    checkpoint = PythonOperator(
+        task_id="advance_batch_checkpoint", python_callable=advance_batch_checkpoint
+    )
+
+    validate >> lock >> inventory >> m1_checks >> dq_build >> gate_test >> silver_build
+    # Keep dbt test invocations sequential because they share target/run_results.json.
+    silver_build >> source_bronze_tests >> dq_tests >> silver_tests >> test_aggregate
+    test_aggregate >> m2 >> m3 >> m4 >> checkpoint

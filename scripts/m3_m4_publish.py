@@ -82,7 +82,7 @@ def put_immutable(
     return f"s3://{bucket}/{key}"
 
 
-def publish_m3_m4(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict[str, str]:
+def publish_m3(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict[str, str]:
     m2 = json.loads(m2_path.read_text(encoding="utf-8"))
     validate_m2(m2)
     batch_id = str(m2["batch_id"])
@@ -94,7 +94,15 @@ def publish_m3_m4(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict
     )
     root = f"{config['sandbox_prefix']}/artifacts/manifests"
     m3_key = f"{root}/m3/batch_id={batch_id}/run_id={run_id}/M3_candidate_validation_manifest.json"
-    m4_key = f"{root}/m4/batch_id={batch_id}/run_id={run_id}/M4_publication_manifest.json"
+    m3_path = (
+        REPO_ROOT
+        / "dbt_project"
+        / "target"
+        / "m3"
+        / f"batch_id={batch_id}"
+        / f"run_id={run_id}"
+        / "M3_candidate_validation_manifest.json"
+    )
     created_at = utc_now()
     tables = m2["table_locations"]
 
@@ -133,6 +141,41 @@ def publish_m3_m4(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict
     }
     m3_uri = put_immutable(s3, config["bucket"], m3_key, m3)
 
+    local_m3 = json.dumps(m3, indent=2, ensure_ascii=False) + "\n"
+    m3_path.parent.mkdir(parents=True, exist_ok=True)
+    if not m3_path.exists():
+        m3_path.write_text(local_m3, encoding="utf-8")
+    return {"m3_uri": m3_uri, "m3_path": str(m3_path), "run_id": run_id}
+
+
+def publish_m4(
+    m2_path: Path,
+    m3_path: Path,
+    airflow_run_id: str,
+    config_path: Path,
+) -> dict[str, str]:
+    m2 = json.loads(m2_path.read_text(encoding="utf-8"))
+    m3 = json.loads(m3_path.read_text(encoding="utf-8"))
+    validate_m2(m2)
+    if (
+        m3.get("manifest_type") != "M3_CANDIDATE_VALIDATION"
+        or m3.get("status") != "VALIDATED"
+        or m3.get("batch_id") != m2.get("batch_id")
+        or m3.get("run_id") != m2.get("pipeline_run_id")
+        or m3.get("airflow_run_id") != airflow_run_id
+    ):
+        raise ValueError("M4 requires the matching validated M3 manifest")
+    batch_id = str(m2["batch_id"])
+    run_id = str(m2["pipeline_run_id"])
+    source_month = str(m2["source_month"])
+    config = load_config(config_path)
+    s3 = boto3.Session(region_name=config["region"]).client(
+        "s3", config=AWS_CLIENT_CONFIG
+    )
+    root = f"{config['sandbox_prefix']}/artifacts/manifests"
+    m3_key = f"{root}/m3/batch_id={batch_id}/run_id={run_id}/M3_candidate_validation_manifest.json"
+    m4_key = f"{root}/m4/batch_id={batch_id}/run_id={run_id}/M4_publication_manifest.json"
+    tables = m2["table_locations"]
     m4 = {
         "manifest_type": "M4_PUBLICATION_RECORD",
         "manifest_version": "1.0",
@@ -161,24 +204,25 @@ def publish_m3_m4(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict
         "manifest_key": m4_key,
     }
     m4_uri = put_immutable(s3, config["bucket"], m4_key, m4)
+    m4_path = (
+        REPO_ROOT
+        / "dbt_project"
+        / "target"
+        / "m4"
+        / f"batch_id={batch_id}"
+        / f"run_id={run_id}"
+        / "M4_publication_manifest.json"
+    )
+    m4_path.parent.mkdir(parents=True, exist_ok=True)
+    if not m4_path.exists():
+        m4_path.write_text(json.dumps(m4, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return {"m3_uri": f"s3://{config['bucket']}/{m3_key}", "m4_uri": m4_uri, "m4_path": str(m4_path), "run_id": run_id}
 
-    for stage, payload in (("m3", m3), ("m4", m4)):
-        local = (
-            REPO_ROOT
-            / "dbt_project"
-            / "target"
-            / stage
-            / f"batch_id={batch_id}"
-            / f"run_id={run_id}"
-            / ("M3_candidate_validation_manifest.json" if stage == "m3" else "M4_publication_manifest.json")
-        )
-        local.parent.mkdir(parents=True, exist_ok=True)
-        if not local.exists():
-            local.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-    return {"m3_uri": m3_uri, "m4_uri": m4_uri, "run_id": run_id}
+
+def publish_m3_m4(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict[str, str]:
+    """Compatibility wrapper for callers that publish both evidence records together."""
+    m3 = publish_m3(m2_path, airflow_run_id, config_path)
+    return publish_m4(m2_path, Path(m3["m3_path"]), airflow_run_id, config_path)
 
 
 def main(argv: list[str] | None = None) -> int:
