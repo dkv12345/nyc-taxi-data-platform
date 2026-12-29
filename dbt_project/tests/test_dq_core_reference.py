@@ -52,6 +52,8 @@ def classify_core(
 
     rules = []
     reasons = []
+    flag_rules = []
+    flag_reasons = []
     if pickup_null or scope_out:
         rules.append("DQ-SCP-01")
     if evaluate and not pickup_null and source_month_mismatch:
@@ -63,7 +65,7 @@ def classify_core(
     if evaluate and (location_null or location_unmatched):
         rules.append("DQ-LOC-01")
     if evaluate and duplicate_candidate:
-        rules.append("DQ-DUP-01")
+        flag_rules.append("DQ-DUP-01")
 
     if pickup_null:
         reasons.append("PICKUP_NULL")
@@ -89,7 +91,7 @@ def classify_core(
     if evaluate and location_unmatched:
         reasons.append("LOC_UNMATCHED")
     if evaluate and duplicate_candidate:
-        reasons.append("DUP_CANDIDATE_KEY")
+        flag_reasons.append("SUSPECTED_DUP")
 
     status = (
         "SCOPE_EXCLUDED"
@@ -101,6 +103,8 @@ def classify_core(
     return {
         "rules": rules,
         "reasons": reasons,
+        "flag_rules": flag_rules,
+        "flag_reasons": flag_reasons,
         "primary": reasons[0] if reasons else None,
         "status": status,
     }
@@ -241,6 +245,8 @@ def test_scope_is_start_inclusive_and_end_exclusive():
     assert result == {
         "rules": ["DQ-SCP-01"],
         "reasons": ["SCOPE_OUT"],
+        "flag_rules": [],
+        "flag_reasons": [],
         "primary": "SCOPE_OUT",
         "status": "SCOPE_EXCLUDED",
     }
@@ -293,14 +299,16 @@ def test_special_zone_ids_are_valid_without_lookup_matches():
     assert result["rules"] == []
 
 
-def test_duplicate_candidate_excess_is_quarantined_after_core_rules():
+def test_duplicate_candidate_is_kept_and_flagged_not_quarantined():
     result = valid_row(duplicate_candidate=True)
 
     assert result == {
-        "rules": ["DQ-DUP-01"],
-        "reasons": ["DUP_CANDIDATE_KEY"],
-        "primary": "DUP_CANDIDATE_KEY",
-        "status": "QUARANTINE",
+        "rules": [],
+        "reasons": [],
+        "flag_rules": ["DQ-DUP-01"],
+        "flag_reasons": ["SUSPECTED_DUP"],
+        "primary": None,
+        "status": "CORE_CLEAN",
     }
 
 
@@ -370,13 +378,6 @@ def test_performance_thresholds_are_strict_and_do_not_change_core_status():
         duration_min=60,
     )
     assert over_speed_threshold["speed"]
-
-
-def test_publish_gate_excludes_scope_out_and_honors_rate_boundaries():
-    assert publish_gate_status(in_scope_rows=0, quarantine_rows=0) == "INVALID_INPUT"
-    assert publish_gate_status(in_scope_rows=400, quarantine_rows=20) == "PASS"
-    assert publish_gate_status(in_scope_rows=400, quarantine_rows=21) == "WARNING"
-    assert publish_gate_status(in_scope_rows=400, quarantine_rows=40) == "BLOCK"
 
 
 def test_candidate_trip_id_normalizes_timestamp_precision_and_amount_scale():
@@ -466,7 +467,11 @@ def test_core_dq_catalog_ids_and_priority_match_dq_model():
         rule["priority"] for rule in rules
     )
     assert all(rule["rule_id"] in sql for rule in rules)
-    assert catalog["candidate_key"]["hash"] == "SHA-256"
+    assert catalog["duplicate_signature"]["hash"] == "SHA-256"
+    assert catalog["publish_gate"]["denominator"] == "raw_batch_count"
+    assert catalog["reason_code_crosswalk"]["PICKUP_NULL"] == "PU_NULL"
+    assert catalog["reason_code_crosswalk"]["DST_SPRING_FORWARD"] == "DST_WINDOW"
+    assert "dq_brd_reason_codes" in sql
     assert project["vars"]["dq_rule_version"] == catalog["rule_set"]
     assert (
         project["vars"]["dq_global_scope_start"]
@@ -519,3 +524,106 @@ def test_domain_catalogs_match_silver_dq_outputs():
     assert configured_identifiers <= sql_identifiers
     assert performance["implementation"]["rule_version"] == "TR009_PERFORMANCE_V1.1"
     assert mobility["location_reference"]["null_or_unmatched"]["rule_id"] == "DQ-LOC-01"
+
+
+def evaluate_publish_gate(
+    *,
+    raw_batch_count: int,
+    in_scope_raw_count: int,
+    quarantine_unique_count: int,
+    core_null_fk_bad_rows: int,
+    batch_mode: str,
+    source_month: str,
+) -> str:
+    if raw_batch_count == 0 or in_scope_raw_count == 0:
+        return "INVALID_INPUT"
+    core_null_fk_rate = 100.0 * core_null_fk_bad_rows / raw_batch_count
+    quarantine_rate = 100.0 * quarantine_unique_count / raw_batch_count
+    if core_null_fk_rate > 1.0:
+        return "BLOCK"
+    if batch_mode == "daily" and source_month == "2025-05":
+        if quarantine_rate > 15.0:
+            return "BLOCK"
+    elif quarantine_rate > 10.0:
+        return "BLOCK"
+    if quarantine_rate > 7.0:
+        return "WARNING"
+    return "PASS"
+
+
+def test_publish_gate_boundaries_and_mode_thresholds():
+    # Exact 7% is PASS
+    assert evaluate_publish_gate(
+        raw_batch_count=1000,
+        in_scope_raw_count=1000,
+        quarantine_unique_count=70,
+        core_null_fk_bad_rows=10,  # exact 1.0% is not > 1%
+        batch_mode="monthly",
+        source_month="2025-03",
+    ) == "PASS"
+
+    # >7% and exact 10% monthly is WARNING (not BLOCK)
+    assert evaluate_publish_gate(
+        raw_batch_count=1000,
+        in_scope_raw_count=1000,
+        quarantine_unique_count=100,
+        core_null_fk_bad_rows=10,
+        batch_mode="monthly",
+        source_month="2025-03",
+    ) == "WARNING"
+
+    # >10% monthly is BLOCK
+    assert evaluate_publish_gate(
+        raw_batch_count=1000,
+        in_scope_raw_count=1000,
+        quarantine_unique_count=101,
+        core_null_fk_bad_rows=0,
+        batch_mode="monthly",
+        source_month="2025-03",
+    ) == "BLOCK"
+
+    # Exact 15% daily May is WARNING (not BLOCK), >15% is BLOCK
+    assert evaluate_publish_gate(
+        raw_batch_count=1000,
+        in_scope_raw_count=1000,
+        quarantine_unique_count=150,
+        core_null_fk_bad_rows=0,
+        batch_mode="daily",
+        source_month="2025-05",
+    ) == "WARNING"
+    assert evaluate_publish_gate(
+        raw_batch_count=1000,
+        in_scope_raw_count=1000,
+        quarantine_unique_count=151,
+        core_null_fk_bad_rows=0,
+        batch_mode="daily",
+        source_month="2025-05",
+    ) == "BLOCK"
+
+    # Core NULL/FK > 1% is BLOCK even when quarantine rate <= 7%
+    assert evaluate_publish_gate(
+        raw_batch_count=1000,
+        in_scope_raw_count=1000,
+        quarantine_unique_count=11,
+        core_null_fk_bad_rows=11,
+        batch_mode="daily",
+        source_month="2025-05",
+    ) == "BLOCK"
+
+
+def test_int_publish_gate_sql_uses_raw_batch_count_and_new_thresholds():
+    project_root = Path(__file__).resolve().parents[2]
+    gate_sql = (
+        project_root
+        / "dbt_project"
+        / "models"
+        / "staging"
+        / "int_publish_gate.sql"
+    ).read_text(encoding="utf-8")
+    normalized = " ".join(gate_sql.split())
+    assert "raw_batch_count" in normalized
+    assert "disposition_quarantine_count" in normalized
+    assert "core_null_fk_rate_pct > 1" in normalized
+    assert "quarantine_rate_pct > 15" in normalized
+    assert "quarantine_rate_pct > 10" in normalized
+    assert "quarantine_rate_pct > 7" in normalized

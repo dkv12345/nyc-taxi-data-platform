@@ -143,12 +143,16 @@ def failed_manifest(
     dbt_run_id: str,
     failure_reason: str,
     airflow_run_id: str | None = None,
+    candidate_run_id: str | None = None,
 ) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
+    batch_mode = "daily" if batch_id.startswith("daily_") else "monthly"
     return {
         "manifest_type": "M2_SILVER_EXECUTION",
         "manifest_version": "1.0",
         "batch_id": batch_id,
+        "batch_mode": batch_mode,
+        "candidate_run_id": candidate_run_id or batch_id,
         "source_month": source_month,
         "aws_account_id": config["expected_account_id"],
         "aws_region": config["region"],
@@ -183,6 +187,7 @@ def collect_m2(
     query_timeout_seconds: int,
     failure_reason: str | None,
     airflow_run_id: str | None = None,
+    candidate_run_id: str | None = None,
 ) -> dict[str, Any]:
     if not MONTH_RE.fullmatch(source_month):
         raise ValueError("source_month must use YYYY-MM format")
@@ -232,11 +237,12 @@ def collect_m2(
     database = "nyc_taxi_sandbox"
     source_table = f"{quote_identifier(config['catalog'])}.{quote_identifier(database)}.{quote_identifier('nhat_huy__int_trips_dq')}"
     gate_table = f"{quote_identifier(config['catalog'])}.{quote_identifier(database)}.{quote_identifier('nhat_huy__int_publish_gate')}"
-    clean_table_name = "nhat_huy__silver_trips"
-    disposition_table_name = "nhat_huy__silver_trips_quarantine"
+    clean_table_name = "nhat_huy__silver_candidate_trips"
+    disposition_table_name = "nhat_huy__silver_candidate_trips_quarantine"
     clean_table = f"{quote_identifier(config['catalog'])}.{quote_identifier(database)}.{quote_identifier(clean_table_name)}"
     disposition_table = f"{quote_identifier(config['catalog'])}.{quote_identifier(database)}.{quote_identifier(disposition_table_name)}"
     escaped_batch = batch_id.replace("'", "''")
+    resolved_candidate_run_id = (candidate_run_id or batch_id).replace("'", "''")
     clean_start = scope["start"]
     clean_end = scope["end"]
 
@@ -254,6 +260,7 @@ def collect_m2(
         select count(*) as silver_clean_count
         from {clean_table}
         where batch_id = '{escaped_batch}'
+          and pipeline_run_id = '{resolved_candidate_run_id}'
           and pickup_date >= date '{clean_start}'
           and pickup_date < date '{clean_end}'
     ),
@@ -261,23 +268,35 @@ def collect_m2(
         select count(*) as quarantine_table_count
         from {disposition_table}
         where batch_id = '{escaped_batch}'
+          and pipeline_run_id = '{resolved_candidate_run_id}'
           and source_file_month = '{source_month}'
     ),
     gate as (
-        select gate_status, quarantine_rate_pct
+        select
+            gate_status,
+            quarantine_rate_pct,
+            batch_mode,
+            core_null_fk_bad_rows,
+            core_null_fk_rate_pct,
+            pu_null_count,
+            do_null_count,
+            dist_null_count,
+            loc_invalid_count
         from {gate_table}
     )
     select raw_all_count, in_scope_raw_count, out_of_scope_count,
            source_month_mismatch_count, dq_quarantine_unique_count,
            silver_clean_count, quarantine_table_count,
-           gate_status, quarantine_rate_pct
+           gate_status, quarantine_rate_pct,
+           batch_mode, core_null_fk_bad_rows, core_null_fk_rate_pct,
+           pu_null_count, do_null_count, dist_null_count, loc_invalid_count
     from source_counts cross join clean_counts
     cross join disposition_counts cross join gate
     """
     count_rows, count_query_id = execute_query(
         athena, count_sql, config, timeout_seconds=query_timeout_seconds
     )
-    if len(count_rows) != 1 or len(count_rows[0]) < 9:
+    if len(count_rows) != 1 or len(count_rows[0]) < 16:
         raise RuntimeError("M2 count query did not return one complete row")
     values = count_rows[0]
     raw_all = int_value(values[0], "raw_all_count")
@@ -289,6 +308,13 @@ def collect_m2(
     disposition = int_value(values[6], "quarantine_table_count")
     gate_status = values[7]
     quarantine_rate = float(values[8]) if values[8] is not None else None
+    batch_mode = values[9] or ("daily" if batch_id.startswith("daily_") else "monthly")
+    core_null_fk_bad_rows = int_value(values[10], "core_null_fk_bad_rows")
+    core_null_fk_rate_pct = float(values[11]) if values[11] is not None else 0.0
+    pu_null_count = int_value(values[12], "pu_null_count")
+    do_null_count = int_value(values[13], "do_null_count")
+    dist_null_count = int_value(values[14], "dist_null_count")
+    loc_invalid_count = int_value(values[15], "loc_invalid_count")
 
     rule_sql = f"""
     select rule_id, count(*) as violation_count
@@ -307,30 +333,31 @@ def collect_m2(
         if len(row) >= 2 and row[0] is not None
     }
 
-    clean_glue = glue.get_table(DatabaseName=database, Name=clean_table_name)["Table"]
-    disposition_glue = glue.get_table(DatabaseName=database, Name=disposition_table_name)["Table"]
-    clean_location = clean_glue["StorageDescriptor"]["Location"]
-    disposition_location = disposition_glue["StorageDescriptor"]["Location"]
-    clean_partition_keys = [
-        item["Name"] for item in clean_glue.get("PartitionKeys", [])
-    ]
-    disposition_partition_keys = [
-        item["Name"] for item in disposition_glue.get("PartitionKeys", [])
-    ]
-    expected_clean_location = (
+    candidate_clean_glue = glue.get_table(DatabaseName=database, Name=clean_table_name)["Table"]
+    candidate_disposition_glue = glue.get_table(DatabaseName=database, Name=disposition_table_name)["Table"]
+    candidate_clean_location = candidate_clean_glue["StorageDescriptor"]["Location"]
+    candidate_disposition_location = candidate_disposition_glue["StorageDescriptor"]["Location"]
+    expected_candidate_clean_location = (
         "s3://nyc-taxi-data-platform-central-2026/"
-        "sandbox/nhat-huy/silver/silver_trips/data/"
+        "sandbox/nhat-huy/silver/candidates/silver_trips/data/"
     )
-    expected_disposition_location = (
+    expected_candidate_disposition_location = (
         "s3://nyc-taxi-data-platform-central-2026/"
-        "sandbox/nhat-huy/silver/quarantine/silver_trips_quarantine/data/"
+        "sandbox/nhat-huy/silver/candidates/quarantine/silver_trips_quarantine/data/"
     )
+    candidate_clean_partition_keys = [
+        item["Name"] for item in candidate_clean_glue.get("PartitionKeys", [])
+    ]
+    candidate_disposition_partition_keys = [
+        item["Name"] for item in candidate_disposition_glue.get("PartitionKeys", [])
+    ]
     locations_match = (
-        clean_location.rstrip("/") == expected_clean_location.rstrip("/")
-        and disposition_location.rstrip("/")
-        == expected_disposition_location.rstrip("/")
-        and clean_partition_keys == ["pickup_date"]
-        and disposition_partition_keys == ["source_file_month"]
+        candidate_clean_location.rstrip("/")
+        == expected_candidate_clean_location.rstrip("/")
+        and candidate_disposition_location.rstrip("/")
+        == expected_candidate_disposition_location.rstrip("/")
+        and candidate_clean_partition_keys == ["pipeline_run_id", "pickup_date"]
+        and candidate_disposition_partition_keys == ["pipeline_run_id", "source_file_month"]
     )
     total_variance = raw_all - clean - disposition
     in_scope_variance = in_scope - clean - dq_quarantine
@@ -385,6 +412,8 @@ def collect_m2(
         "manifest_type": "M2_SILVER_EXECUTION",
         "manifest_version": "1.0",
         "batch_id": batch_id,
+        "batch_mode": batch_mode,
+        "candidate_run_id": candidate_run_id or batch_id,
         "source_month": source_month,
         "batch_start": scope["start"],
         "batch_end": scope["end"],
@@ -405,6 +434,7 @@ def collect_m2(
         "source_schema_fingerprint": m1_source["schema_fingerprint"],
         "zone_lookup_schema_fingerprint": m1_zone["schema_fingerprint"],
         "raw_all_count": raw_all,
+        "raw_batch_count": raw_all,
         "m1_source_row_count": int(m1_source["row_count"]),
         "m1_batch_scope_row_count": m1_batch_scope_count,
         "m1_row_count_match": m1_row_count_match,
@@ -414,6 +444,14 @@ def collect_m2(
         "silver_clean_count": clean,
         "quarantine_table_count": disposition,
         "dq_quarantine_unique_count": dq_quarantine,
+        "core_null_fk_bad_rows": core_null_fk_bad_rows,
+        "core_null_fk_rate_pct": core_null_fk_rate_pct,
+        "core_null_fk_reason_counts": {
+            "PU_NULL": pu_null_count,
+            "DO_NULL": do_null_count,
+            "DIST_NULL": dist_null_count,
+            "LOC_INVALID": loc_invalid_count,
+        },
         "rule_violation_counts": rule_counts,
         "quarantine_rate_pct": quarantine_rate,
         "gate_status": gate_status,
@@ -421,11 +459,16 @@ def collect_m2(
             "raw_minus_clean_and_disposition": total_variance,
             "in_scope_minus_clean_and_dq_quarantine": in_scope_variance,
         },
+        "candidate_locations": {
+            "silver_candidate_trips": candidate_clean_location,
+            "silver_candidate_trips_quarantine": candidate_disposition_location,
+        },
         "table_locations": {
-            "silver_trips": clean_location,
-            "silver_trips_quarantine": disposition_location,
-            "silver_trips_partition_keys": clean_partition_keys,
-            "silver_trips_quarantine_partition_keys": disposition_partition_keys,
+            "silver_trips": "nyc_taxi_sandbox.nhat_huy__silver_trips (view)",
+            "silver_trips_quarantine": "nyc_taxi_sandbox.nhat_huy__silver_trips_quarantine (view)",
+            "published_snapshot_table": "nyc_taxi_sandbox.nhat_huy__silver_published_snapshot",
+            "silver_candidate_trips_partition_keys": candidate_clean_partition_keys,
+            "silver_candidate_trips_quarantine_partition_keys": candidate_disposition_partition_keys,
             "match_expected": locations_match,
         },
         "dbt_test_status": "PASS" if tests_passed else "FAILED",
@@ -451,6 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--source-checksum", required=True)
     parser.add_argument("--zone-checksum", required=True)
     parser.add_argument("--dbt-run-id", required=True)
+    parser.add_argument("--candidate-run-id")
     parser.add_argument("--airflow-run-id")
     parser.add_argument("--failure-reason")
     parser.add_argument("--dbt-test-results", type=Path, default=REPO_ROOT / "dbt_project" / "target" / "run_results.json")
@@ -506,6 +550,7 @@ def main(argv: list[str] | None = None) -> int:
             args.query_timeout_seconds,
             args.failure_reason,
             args.airflow_run_id,
+            args.candidate_run_id,
         )
     except Exception as exc:
         reason = args.failure_reason or "m2_reconciliation_failed"
@@ -518,6 +563,7 @@ def main(argv: list[str] | None = None) -> int:
             args.dbt_run_id,
             f"{reason}: {exc}",
             args.airflow_run_id,
+            args.candidate_run_id,
         )
     local_path = (
         REPO_ROOT

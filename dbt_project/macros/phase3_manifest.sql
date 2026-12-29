@@ -112,3 +112,25 @@
     {%- endif -%}
     {{ return(false) }}
 {%- endmacro %}
+
+{% macro phase3_candidate_already_loaded(
+    relation,
+    batch_id,
+    candidate_run_id
+) -%}
+    {%- if execute -%}
+        {%- set escaped_batch_id = batch_id | replace("'", "''") -%}
+        {%- set escaped_run_id = candidate_run_id | replace("'", "''") -%}
+        {%- set check_sql -%}
+            select count(*) as existing_rows
+            from {{ relation }}
+            where batch_id = '{{ escaped_batch_id }}'
+              and pipeline_run_id = '{{ escaped_run_id }}'
+        {%- endset -%}
+        {%- set result = run_query(check_sql) -%}
+        {%- if result is not none and result.rows | length > 0 -%}
+            {{ return((result.rows[0][0] | int) > 0) }}
+        {%- endif -%}
+    {%- endif -%}
+    {{ return(false) }}
+{%- endmacro %}

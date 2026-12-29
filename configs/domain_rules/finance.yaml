@@ -14,10 +14,17 @@ principles:
   currency: "USD"
 
 eligibility_flags:
+  - name: "is_financial_payment_eligible"
+    rule_id: "DQ-PAY-01"
+    reason_code: "PAY_NON_REV"
+    condition:
+      - "payment_type IN (0, 1, 2) (NULL or out-of-set -> false)"
+    disposition: "retain_in_silver; exclude from Financial KPIs"
   - name: "is_fare_eligible"
     condition:
       - "dq_status = CORE_CLEAN"
-      - "payment_type IN (0, 1, 2)"
+      - "is_financial_payment_eligible"
+      - "not has_negative_amount"
       - "fare_amount IS NOT NULL AND fare_amount >= 0"
   - name: "is_revenue_eligible"
     condition:
@@ -36,12 +43,22 @@ eligibility_flags:
       - "is_card_tip_eligible"
       - "extra IS NOT NULL AND (fare_amount + extra) > 0"
   - name: "is_reconciled"
+    rule_id: "DQ-AMT-03"
+    reason_codes: ["RECON_MISSING", "RECON_MISMATCH"]
     condition:
       - "all 9 fee components and total_amount are NOT NULL"
       - "abs(sum_of_9_components - total_amount) <= 0.01"
   - name: "has_negative_amount"
+    rule_id: "DQ-AMT-01"
+    reason_code: "AMT_NEG"
     condition:
       - "any fare, extra, tax, tip, toll, surcharge, fee, or total amount < 0"
+    disposition: "retain_in_silver; exclude from Financial KPIs"
+  - name: "is_high_amount"
+    rule_id: "DQ-AMT-02"
+    reason_code: "AMT_GT_1000"
+    condition:
+      - "fare_amount > 1000 OR total_amount > 1000"
     disposition: "flag_only"
 
 implementation:

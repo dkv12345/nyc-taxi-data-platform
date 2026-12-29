@@ -93,8 +93,6 @@ with_trip_key as (
             sha256(
                 to_utf8(
                     concat(
-                        coalesce(cast(vendor_id as varchar), ''),
-                        '|',
                         coalesce(
                             date_format(
                                 pickup_datetime,
@@ -117,7 +115,15 @@ with_trip_key as (
                         '|',
                         coalesce(
                             cast(
-                                cast(round(total_amount, 2) as decimal(10, 2))
+                                cast(round(trip_distance_mile, 3) as decimal(12, 3))
+                                as varchar
+                            ),
+                            ''
+                        ),
+                        '|',
+                        coalesce(
+                            cast(
+                                cast(round(fare_amount, 2) as decimal(10, 2))
                                 as varchar
                             ),
                             ''
@@ -125,38 +131,74 @@ with_trip_key as (
                     )
                 )
             )
-        ) as trip_id
+        ) as dup_signature,
+        to_hex(
+            sha256(
+                to_utf8(
+                    concat_ws(
+                        '|',
+                        coalesce(source_file, ''),
+                        coalesce(cast(vendor_id as varchar), ''),
+                        coalesce(date_format(pickup_datetime, '%Y-%m-%d %H:%i:%s.%f'), ''),
+                        coalesce(date_format(dropoff_datetime, '%Y-%m-%d %H:%i:%s.%f'), ''),
+                        coalesce(cast(passenger_count as varchar), ''),
+                        coalesce(cast(trip_distance_mile as varchar), ''),
+                        coalesce(cast(rate_code_id as varchar), ''),
+                        coalesce(store_and_fwd_flag, ''),
+                        coalesce(cast(pu_location_id as varchar), ''),
+                        coalesce(cast(do_location_id as varchar), ''),
+                        coalesce(cast(payment_type as varchar), ''),
+                        coalesce(cast(fare_amount as varchar), ''),
+                        coalesce(cast(extra as varchar), ''),
+                        coalesce(cast(mta_tax as varchar), ''),
+                        coalesce(cast(tip_amount as varchar), ''),
+                        coalesce(cast(tolls_amount as varchar), ''),
+                        coalesce(cast(improvement_surcharge as varchar), ''),
+                        coalesce(cast(total_amount as varchar), ''),
+                        coalesce(cast(congestion_surcharge as varchar), ''),
+                        coalesce(cast(airport_fee as varchar), ''),
+                        coalesce(cast(cbd_congestion_fee as varchar), '')
+                    )
+                )
+            )
+        ) as raw_row_hash
     from with_speed
 ),
 ranked_trips as (
     select
         *,
+        count(*) over (partition by dup_signature) as dup_group_count,
         row_number() over (
-            partition by trip_id
-            order by
-                source_file,
-                passenger_count nulls first,
-                trip_distance_mile nulls first,
-                rate_code_id nulls first,
-                store_and_fwd_flag nulls first,
-                payment_type nulls first,
-                fare_amount nulls first,
-                extra nulls first,
-                mta_tax nulls first,
-                tip_amount nulls first,
-                tolls_amount nulls first,
-                improvement_surcharge nulls first,
-                congestion_surcharge nulls first,
-                airport_fee nulls first,
-                cbd_congestion_fee nulls first
-        ) as trip_id_rank
+            partition by raw_row_hash
+            order by source_file
+        ) as raw_row_occurrence,
+        to_hex(
+            sha256(
+                to_utf8(
+                    concat(
+                        raw_row_hash,
+                        '|',
+                        cast(
+                            row_number() over (
+                                partition by raw_row_hash
+                                order by source_file
+                            ) as varchar
+                        )
+                    )
+                )
+            )
+        ) as trip_id,
+        1 as trip_id_rank
     from with_trip_key
 ),
 flags as (
     select
         *,
-        trip_id_rank > 1 as is_duplicate_candidate,
+        dup_group_count > 1 as is_suspected_dup,
+        dup_group_count > 1 as is_duplicate_candidate,
         pickup_datetime is null as is_pickup_null,
+        dropoff_datetime is null as is_dropoff_null,
+        trip_distance_mile is null as is_distance_null,
         pickup_datetime is not null
             and (
                 pickup_datetime < cast(
@@ -166,6 +208,15 @@ flags as (
                     '{{ var("dq_global_scope_end") }}' as timestamp
                 )
             ) as is_scope_out,
+        pickup_datetime is not null
+            and not (
+                pickup_datetime < cast(
+                    '{{ var("dq_global_scope_start") }}' as timestamp
+                )
+                or pickup_datetime >= cast(
+                    '{{ var("dq_global_scope_end") }}' as timestamp
+                )
+            ) as is_in_scope,
         pickup_datetime is null
             or not (
                 pickup_datetime < cast(
@@ -180,6 +231,13 @@ flags as (
                 source_file_month is null
                 or date_format(pickup_datetime, '%Y-%m') <> source_file_month
             ) as is_source_month_mismatch,
+        not (
+            pickup_datetime is not null
+            and (
+                source_file_month is null
+                or date_format(pickup_datetime, '%Y-%m') <> source_file_month
+            )
+        ) as is_source_month_valid,
         dropoff_datetime is null
             or (
                 pickup_datetime is not null
@@ -200,6 +258,19 @@ flags as (
             and do_lookup_location_id is null
         ) as is_location_unmatched
     from ranked_trips
+),
+core_gate_flags as (
+    select
+        *,
+        (is_location_null or is_location_unmatched) as is_location_invalid,
+        (
+            is_pickup_null
+            or is_dropoff_null
+            or is_distance_null
+            or is_location_null
+            or is_location_unmatched
+        ) as is_core_null_fk_bad
+    from flags
 ),
 with_reasons as (
     select
@@ -227,10 +298,6 @@ with_reasons as (
                     when is_dq_evaluation_row
                      and (is_location_null or is_location_unmatched)
                         then 'DQ-LOC-01'
-                end,
-                case
-                    when is_dq_evaluation_row and is_duplicate_candidate
-                        then 'DQ-DUP-01'
                 end
             ],
             rule_id -> rule_id is not null
@@ -275,14 +342,10 @@ with_reasons as (
                 case
                     when is_dq_evaluation_row and is_location_unmatched
                         then 'LOC_UNMATCHED'
-                end,
-                case
-                    when is_dq_evaluation_row and is_duplicate_candidate
-                        then 'DUP_CANDIDATE_KEY'
                 end
             ],
             reason_code -> reason_code is not null
-        ) as dq_reason_codes,
+        ) as dq_quarantine_reason_codes,
         case
             when is_pickup_null then 'PICKUP_NULL'
             when is_scope_out then 'SCOPE_OUT'
@@ -309,10 +372,8 @@ with_reasons as (
                 then 'LOC_NULL'
             when is_dq_evaluation_row and is_location_unmatched
                 then 'LOC_UNMATCHED'
-            when is_dq_evaluation_row and is_duplicate_candidate
-                then 'DUP_CANDIDATE_KEY'
         end as dq_primary_reason
-    from flags
+    from core_gate_flags
 ),
 with_status as (
     select
@@ -342,6 +403,16 @@ domain_flags as (
         coalesce(do_location_id in (264, 265), false)
             as is_special_dropoff_zone,
         coalesce(passenger_count = 0, false) as is_zero_passenger,
+        coalesce(passenger_count in (7, 8, 9), false) as is_rare_passenger,
+        coalesce(passenger_count = 0 or passenger_count in (7, 8, 9), false)
+            as is_passenger_anomaly,
+        (
+            passenger_count is null
+            and rate_code_id is null
+            and store_and_fwd_flag is null
+            and congestion_surcharge is null
+            and airport_fee is null
+        ) as is_flex_fare_null,
         (
             passenger_count is null
             and rate_code_id is null
@@ -349,6 +420,15 @@ domain_flags as (
             and congestion_surcharge is null
             and airport_fee is null
         ) as is_five_null_columns,
+        coalesce(
+            pickup_datetime >= timestamp '2025-03-09 00:00:00'
+            and pickup_datetime < timestamp '2025-03-09 02:00:00'
+            and dropoff_datetime >= timestamp '2025-03-09 03:00:00',
+            false
+        ) as is_dst_window,
+        coalesce(rate_code_id = 99, false) as is_ratecode_unknown,
+        coalesce(payment_type in (0, 1, 2), false)
+            as is_financial_payment_eligible,
         coalesce(
             fare_amount < 0
             or extra < 0
@@ -362,12 +442,50 @@ domain_flags as (
             or total_amount < 0,
             false
         ) as has_negative_amount,
+        coalesce(
+            fare_amount > 1000 or total_amount > 1000,
+            false
+        ) as is_high_amount,
         coalesce(trip_distance_km > 160, false) as is_distance_outlier,
         coalesce(trip_duration_min > 1440, false) as is_duration_outlier,
         coalesce(trip_speed_kmh > 160, false) as is_speed_outlier,
+        (
+            dq_status = 'CORE_CLEAN'
+            and not is_distance_invalid
+            and trip_distance_km is not null
+            and not coalesce(trip_distance_km > 160, false)
+        ) as is_distance_valid,
+        (
+            dq_status = 'CORE_CLEAN'
+            and not is_time_invalid
+            and trip_duration_min is not null
+            and not coalesce(trip_duration_min > 1440, false)
+        ) as is_duration_valid,
+        (
+            dq_status = 'CORE_CLEAN'
+            and not is_distance_invalid
+            and not is_time_invalid
+            and trip_speed_kmh is not null
+            and not coalesce(trip_speed_kmh > 160, false)
+        ) as is_speed_valid,
+        cast(pickup_datetime as date) as pickup_date_local,
+        hour(pickup_datetime) as pickup_hour_local,
         coalesce(
             dq_status = 'CORE_CLEAN'
-            and payment_type in (0, 1, 2)
+            and coalesce(payment_type in (0, 1, 2), false)
+            and not coalesce(
+                fare_amount < 0
+                or extra < 0
+                or mta_tax < 0
+                or tip_amount < 0
+                or tolls_amount < 0
+                or improvement_surcharge < 0
+                or congestion_surcharge < 0
+                or airport_fee < 0
+                or cbd_congestion_fee < 0
+                or total_amount < 0,
+                false
+            )
             and fare_amount is not null
             and fare_amount >= 0,
             false
@@ -390,7 +508,19 @@ eligibility as (
             and tip_amount is not null
             and tip_amount >= 0,
             false
-        ) as is_tip_eligible
+        ) as is_tip_eligible,
+        (
+            fare_amount is null
+            or extra is null
+            or mta_tax is null
+            or tip_amount is null
+            or tolls_amount is null
+            or improvement_surcharge is null
+            or congestion_surcharge is null
+            or airport_fee is null
+            or cbd_congestion_fee is null
+            or total_amount is null
+        ) as is_recon_missing
     from domain_flags
 ),
 final_flags as (
@@ -407,17 +537,8 @@ final_flags as (
             and (fare_amount + extra) > 0,
             false
         ) as is_card_tip_rate_eligible,
-        coalesce(
-            fare_amount is not null
-            and extra is not null
-            and mta_tax is not null
-            and tip_amount is not null
-            and tolls_amount is not null
-            and improvement_surcharge is not null
-            and congestion_surcharge is not null
-            and airport_fee is not null
-            and cbd_congestion_fee is not null
-            and total_amount is not null
+        (
+            not is_recon_missing
             and abs(
                 (
                     fare_amount
@@ -430,18 +551,124 @@ final_flags as (
                     + airport_fee
                     + cbd_congestion_fee
                 ) - total_amount
-            ) <= 0.01,
-            false
+            ) <= 0.01
         ) as is_reconciled,
+        (
+            not is_recon_missing
+            and abs(
+                (
+                    fare_amount
+                    + extra
+                    + mta_tax
+                    + tip_amount
+                    + tolls_amount
+                    + improvement_surcharge
+                    + congestion_surcharge
+                    + airport_fee
+                    + cbd_congestion_fee
+                ) - total_amount
+            ) > 0.01
+        ) as is_recon_mismatch,
         coalesce(
             is_common_clean
             and not is_distance_outlier
             and not is_duration_outlier
             and not is_speed_outlier,
             false
-        ) as is_performance_eligible
+        ) as is_performance_eligible,
+        filter(
+            array[
+                case when is_flex_fare_null then 'DQ-NULL-01' end,
+                case when is_suspected_dup then 'DQ-DUP-01' end,
+                case when is_dst_window then 'DQ-DST-01' end,
+                case when is_special_zone then 'DQ-LOC-02' end,
+                case when is_ratecode_unknown then 'DQ-DOM-01' end,
+                case when not is_financial_payment_eligible then 'DQ-PAY-01' end,
+                case when has_negative_amount then 'DQ-AMT-01' end,
+                case when is_high_amount then 'DQ-AMT-02' end,
+                case when is_recon_missing or (
+                    not is_recon_missing
+                    and abs(
+                        (
+                            fare_amount + extra + mta_tax + tip_amount
+                            + tolls_amount + improvement_surcharge
+                            + congestion_surcharge + airport_fee
+                            + cbd_congestion_fee
+                        ) - total_amount
+                    ) > 0.01
+                ) then 'DQ-AMT-03' end,
+                case when is_distance_outlier then 'DQ-DIST-02' end,
+                case when is_duration_outlier then 'DQ-TIME-02' end,
+                case when is_speed_outlier then 'DQ-SPD-01' end,
+                case when is_passenger_anomaly then 'DQ-PAX-01' end
+            ],
+            rule_id -> rule_id is not null
+        ) as dq_flag_rule_ids,
+        filter(
+            array[
+                case when is_flex_fare_null then 'FLEX_FARE_NULL' end,
+                case when is_suspected_dup then 'SUSPECTED_DUP' end,
+                case when is_dst_window then 'DST_SPRING_FORWARD' end,
+                case when is_special_zone then 'SPECIAL_ZONE' end,
+                case when is_ratecode_unknown then 'RATECODE_UNKNOWN' end,
+                case when not is_financial_payment_eligible then 'PAY_NON_REV' end,
+                case when has_negative_amount then 'AMT_NEG' end,
+                case when is_high_amount then 'AMT_GT_1000' end,
+                case when is_recon_missing then 'RECON_MISSING' end,
+                case when (
+                    not is_recon_missing
+                    and abs(
+                        (
+                            fare_amount + extra + mta_tax + tip_amount
+                            + tolls_amount + improvement_surcharge
+                            + congestion_surcharge + airport_fee
+                            + cbd_congestion_fee
+                        ) - total_amount
+                    ) > 0.01
+                ) then 'RECON_MISMATCH' end,
+                case when is_distance_outlier then 'DIST_OUTLIER' end,
+                case when is_duration_outlier then 'DUR_OUTLIER' end,
+                case when is_speed_outlier then 'SPD_OUTLIER' end,
+                case when is_zero_passenger then 'PAX_ZERO' end,
+                case when is_rare_passenger then 'PAX_RARE' end
+            ],
+            reason_code -> reason_code is not null
+        ) as dq_flag_reason_codes
     from eligibility
+),
+with_reason_string as (
+    select
+        *,
+        concat(dq_rule_ids, dq_flag_rule_ids) as all_dq_rule_ids,
+        concat(dq_quarantine_reason_codes, dq_flag_reason_codes) as dq_reason_code_array,
+        nullif(
+            array_join(
+                concat(dq_quarantine_reason_codes, dq_flag_reason_codes),
+                '|'
+            ),
+            ''
+        ) as dq_reason_codes,
+        nullif(
+            array_join(
+                array_distinct(
+                    transform(
+                        concat(dq_quarantine_reason_codes, dq_flag_reason_codes),
+                        code -> case code
+                            when 'PICKUP_NULL' then 'PU_NULL'
+                            when 'DROPOFF_NULL' then 'DO_NULL'
+                            when 'LOC_NULL' then 'LOC_INVALID'
+                            when 'LOC_UNMATCHED' then 'LOC_INVALID'
+                            when 'DST_SPRING_FORWARD' then 'DST_WINDOW'
+                            else code
+                        end
+                    )
+                ),
+                '|'
+            ),
+            ''
+        ) as dq_brd_reason_codes
+    from final_flags
 )
 select
-    final_flags.*
-from final_flags
+    with_reason_string.*
+from with_reason_string

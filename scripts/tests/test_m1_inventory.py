@@ -230,6 +230,54 @@ class M1InventoryTests(unittest.TestCase):
                 True,
             )
 
+    def test_empty_daily_batch_scope_fails_fast(self):
+        config = {
+            "bucket": "nyc-taxi-data-platform-central-2026",
+            "schema_version": "DEV_RAW_CATALOG_V1",
+            "dq_rule_version": "DQ_RULE_CATALOG_V1.1",
+        }
+        trip_object = {
+            "key": "raw/yellow_taxi/yellow_tripdata_2025-05.parquet",
+            "size_bytes": 100,
+            "source_sha256": "A" * 64,
+            "schema_fingerprint": "B" * 64,
+        }
+        zone_object = {
+            "key": "raw/zone_lookup/taxi_zone_lookup.csv",
+            "size_bytes": 20,
+            "source_sha256": "C" * 64,
+            "schema_fingerprint": "D" * 64,
+        }
+        trip_query = {
+            "values": ["4000000"],
+            "query_id": "trip-query-id",
+            "data_scanned_bytes": 0,
+        }
+        batch_scope_query = {
+            "values": ["0"],
+            "query_id": "scope-query-id",
+            "data_scanned_bytes": 0,
+        }
+        zone_query = {
+            "values": ["265", "265", "0"],
+            "query_id": "zone-query-id",
+            "data_scanned_bytes": 12329,
+        }
+        with self.assertRaisesRegex(RuntimeError, "COM-SCHEMA-01"):
+            build_manifest(
+                config,
+                "daily_2025-05-26",
+                "2025-05",
+                trip_object,
+                zone_object,
+                trip_query,
+                zone_query,
+                datetime(2026, 12, 23, tzinfo=timezone.utc),
+                "commit-sha",
+                True,
+                batch_scope_query=batch_scope_query,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

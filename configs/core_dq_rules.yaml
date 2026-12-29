@@ -18,36 +18,38 @@ scope:
   end_exclusive: "2025-06-01 00:00:00"
   timezone: "America/New_York"
 
-candidate_key:
-  name: "yellow_taxi_trip_candidate_v1"
-  grain: "one source record per Yellow Taxi trip"
-  decision_status: "user_confirmed_for_DEV; BA/Lead sign-off pending for QAS/PRD"
+duplicate_signature:
+  name: "yellow_taxi_dup_signature_v1"
+  grain: "business duplicate signature (keep-and-flag; does not quarantine)"
+  decision_status: "BRD_V1.1_CONFIRMED"
   fields:
-    - "vendorid"
     - "tpep_pickup_datetime"
     - "tpep_dropoff_datetime"
     - "pulocationid"
     - "dolocationid"
-    - "total_amount"
+    - "trip_distance"
+    - "fare_amount"
   bronze_aliases:
-    - "vendor_id"
     - "pickup_datetime"
     - "dropoff_datetime"
     - "pu_location_id"
     - "do_location_id"
-    - "total_amount"
+    - "trip_distance_mile"
+    - "fare_amount"
   hash: "SHA-256"
   delimiter: "|"
   null_value: ""
   normalization:
     integer: "CAST(value AS VARCHAR)"
     timestamp: "date_format(value, '%Y-%m-%d %H:%i:%s')"
+    distance: "CAST(CAST(ROUND(value, 3) AS DECIMAL(12,3)) AS VARCHAR)"
     amount: "CAST(CAST(ROUND(value, 2) AS DECIMAL(10,2)) AS VARCHAR)"
   deduplication:
-    partition_by: "trip_id within selected batch"
-    keep: "first by source_file then stable ordering of remaining source fields"
-    excess_disposition: "QUARANTINE"
-    excess_rule_id: "DQ-DUP-01"
+    partition_by: "dup_signature within selected batch"
+    disposition: "KEEP_AND_FLAG"
+    flag_column: "is_suspected_dup"
+    reason_code: "SUSPECTED_DUP"
+    rule_id: "DQ-DUP-01"
 
 rules:
   - rule_id: "DQ-SCP-01"
@@ -97,21 +99,84 @@ rules:
   - rule_id: "DQ-DUP-01"
     priority: 6
     category: "uniqueness"
-    condition: "trip_id occurs more than once in the selected batch"
+    condition: "dup_signature occurs more than once in the selected batch"
     reason_codes:
-      - "DUP_CANDIDATE_KEY"
-    disposition: "QUARANTINE_EXCESS_ROWS"
+      - "SUSPECTED_DUP"
+    disposition: "KEEP_AND_FLAG"
+
+publish_gate:
+  denominator: "raw_batch_count"
+  distinct_row_counting: true
+  thresholds:
+    warning_gt_pct: 7.0
+    monthly_block_gt_pct: 10.0
+    daily_may_block_gt_pct: 15.0
+    core_null_fk_block_gt_pct: 1.0
+  core_null_fk_reasons:
+    - "PICKUP_NULL"
+    - "DROPOFF_NULL"
+    - "DIST_NULL"
+    - "LOC_INVALID"
+
+reason_code_crosswalk:
+  PICKUP_NULL: "PU_NULL"
+  DROPOFF_NULL: "DO_NULL"
+  LOC_NULL: "LOC_INVALID"
+  LOC_UNMATCHED: "LOC_INVALID"
+  DST_SPRING_FORWARD: "DST_WINDOW"
 
 non_quarantine_flags:
+  flex_fare:
+    - rule_id: "DQ-NULL-01"
+      name: "is_flex_fare_null"
+      reason_code: "FLEX_FARE_NULL"
+      disposition: "retain_in_silver_and_flag"
+  temporal_dst:
+    - rule_id: "DQ-DST-01"
+      name: "is_dst_window"
+      reason_code: "DST_SPRING_FORWARD"
+      disposition: "retain_in_silver_and_flag"
+  domain_reference:
+    - rule_id: "DQ-LOC-02"
+      name: "is_special_zone"
+      reason_code: "SPECIAL_ZONE"
+      disposition: "retain_in_silver_and_flag"
+    - rule_id: "DQ-DOM-01"
+      name: "is_ratecode_unknown"
+      reason_code: "RATECODE_UNKNOWN"
+      disposition: "retain_in_silver_and_flag"
+    - rule_id: "DQ-PAX-01"
+      name: "is_passenger_anomaly"
+      reason_codes: ["PAX_ZERO", "PAX_RARE"]
+      disposition: "retain_in_silver_and_flag"
   performance:
     version: "TR009_PERFORMANCE_V1.1"
     rules:
-      - name: "is_distance_outlier"
+      - rule_id: "DQ-DIST-02"
+        name: "is_distance_outlier"
         condition: "trip_distance_km > 160"
-      - name: "is_duration_outlier"
+      - rule_id: "DQ-TIME-02"
+        name: "is_duration_outlier"
         condition: "trip_duration_min > 1440"
-      - name: "is_speed_outlier"
+      - rule_id: "DQ-SPD-01"
+        name: "is_speed_outlier"
         condition: "trip_speed_kmh > 160"
     disposition: "retain_in_silver_and_exclude_from_performance_kpis"
   financial:
-    null_or_negative_amounts: "retain_in_silver; eligibility flags are false"
+    rules:
+      - rule_id: "DQ-PAY-01"
+        name: "is_financial_payment_eligible"
+        reason_code: "PAY_NON_REV"
+        disposition: "retain_in_silver_and_exclude_from_financial_kpis"
+      - rule_id: "DQ-AMT-01"
+        name: "has_negative_amount"
+        reason_code: "AMT_NEG"
+        disposition: "retain_in_silver_and_exclude_from_financial_kpis"
+      - rule_id: "DQ-AMT-02"
+        name: "is_high_amount"
+        reason_code: "AMT_GT_1000"
+        disposition: "retain_in_silver_and_flag"
+      - rule_id: "DQ-AMT-03"
+        name: "is_reconciled"
+        reason_codes: ["RECON_MISSING", "RECON_MISMATCH"]
+        disposition: "retain_in_silver_and_flag"

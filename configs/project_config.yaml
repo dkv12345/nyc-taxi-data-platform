@@ -24,6 +24,7 @@ s3:
     raw_zone_lookup: "s3://nyc-taxi-data-platform-central-2026/raw/zone_lookup/"
     silver_clean: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/silver/silver_trips/"
     silver_quarantine: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/silver/quarantine/silver_trips_quarantine/"
+    silver_published_snapshots: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/silver/published_snapshots/"
     silver_clean_export: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/silver/exports/silver_trips/"
     silver_quarantine_export: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/silver/exports/silver_trips_quarantine/"
     silver_export_staging: "s3://nyc-taxi-data-platform-central-2026/sandbox/nhat-huy/artifacts/silver-export-staging/"
@@ -46,6 +47,7 @@ glue_catalog:
       tables:
         fact_trips_clean: "nhat_huy__silver_trips"
         quarantine_trips: "nhat_huy__silver_trips_quarantine"
+        published_snapshot_pointer: "nhat_huy__silver_published_snapshot"
     gold:
       name: "nyc_taxi_gold"
       tables:

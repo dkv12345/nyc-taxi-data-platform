@@ -1,64 +1,61 @@
 version: 2
 
+sources:
+  - name: silver_published
+    schema: nyc_taxi_sandbox
+    tables:
+      - name: snapshot
+        identifier: nhat_huy__silver_published_snapshot
+        description: >
+          One Glue Catalog pointer to the complete published Silver snapshot.
+          Clean and Quarantine compatibility views read this same snapshot.
+
 models:
   - name: silver_trips
     description: >
-      Incremental Hive Parquet table containing one retained row per approved
-      candidate trip_id in the selected batch. All output is isolated to the
-      nhat-huy sandbox target.
-    columns:
-      - name: trip_id
-        data_tests:
-          - not_null
-          - unique
-      - name: batch_id
-        data_tests:
-          - not_null
-      - name: dq_rule_version
-        data_tests:
-          - not_null
-      - name: source_checksum
-        data_tests:
-          - not_null
-      - name: zone_lookup_checksum
-        data_tests:
-          - not_null
-      - name: schema_version
-        data_tests:
-          - not_null
-      - name: pickup_date
-        data_tests:
-          - not_null
+      Compatibility view over the single atomic published snapshot, filtered
+      to rows retained in Silver Clean.
 
   - name: silver_trips_quarantine
     description: >
-      Incremental Hive Parquet disposition table for DQ rejects, duplicate excess
-      rows, and out-of-scope records, preserving source and DQ lineage.
+      Compatibility view over the same atomic snapshot, filtered to
+      QUARANTINE and SCOPE_EXCLUDED dispositions.
+
+  - name: silver_candidate_trips
+    columns:
+      - name: trip_id
+        data_tests: [not_null, unique]
+      - name: batch_id
+        data_tests: [not_null]
+      - name: dq_rule_version
+        data_tests: [not_null]
+      - name: source_checksum
+        data_tests: [not_null]
+      - name: zone_lookup_checksum
+        data_tests: [not_null]
+      - name: schema_version
+        data_tests: [not_null]
+      - name: pickup_date
+        data_tests: [not_null]
+
+  - name: silver_candidate_trips_quarantine
     columns:
       - name: quarantine_record_id
-        data_tests:
-          - not_null
-          - unique
+        data_tests: [not_null, unique]
       - name: dq_status
         data_tests:
           - not_null
           - accepted_values:
               values: ["QUARANTINE", "SCOPE_EXCLUDED"]
       - name: dq_primary_reason
-        data_tests:
-          - not_null
+        data_tests: [not_null]
       - name: batch_id
-        data_tests:
-          - not_null
+        data_tests: [not_null]
       - name: dq_rule_version
-        data_tests:
-          - not_null
+        data_tests: [not_null]
       - name: source_checksum
-        data_tests:
-          - not_null
+        data_tests: [not_null]
       - name: zone_lookup_checksum
-        data_tests:
-          - not_null
+        data_tests: [not_null]
       - name: schema_version
-        data_tests:
-          - not_null
+        data_tests: [not_null]

@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from pathlib import Path
 from typing import Any
@@ -37,16 +38,107 @@ def log_event(
     result: str,
     **details: Any,
 ) -> None:
+    now_utc = datetime.now(timezone.utc)
+    now_local = now_utc.astimezone(timezone(timedelta(hours=7)))
+    event_type = "SUCCEEDED" if result == "SUCCESS" else "FAILED" if result == "FAILED" else result
     event = {
+        "log_schema_version": "1.0.0",
+        "event_id": str(uuid4()),
+        "event_type": event_type,
+        "event_time_utc": now_utc.isoformat().replace("+00:00", "Z"),
+        "event_time_local": now_local.isoformat(),
+        "timezone": "Asia/Bangkok",
         "environment": environment,
+        "dag_id": details.pop("dag_id", "phase3_silver_batch"),
+        "dag_run_id": airflow_run_id,
+        "task_id": details.pop("task_id", stage),
+        "task_attempt": details.pop("task_attempt", 1),
+        "job_name": details.pop("job_name", stage),
+        "job_run_id": details.pop("job_run_id", None),
+        "executor": details.pop("executor", "airflow"),
         "dataset_id": "tlc_yellow",
         "logical_batch_id": batch_id,
+        "source_month": details.pop("source_month", batch_id.split("_", 1)[1][:7] if "_" in batch_id else None),
+        "batch_mode": "daily" if batch_id.startswith("daily_") else "monthly",
+        "window_start": details.pop("window_start", None),
+        "window_end": details.pop("window_end", None),
         "airflow_run_id": airflow_run_id,
         "stage": stage,
+        "status": event_type,
         "result": result,
+        "source_sha256": details.pop("source_sha256", None),
+        "zone_lookup_sha256": details.pop("zone_lookup_sha256", None),
+        "code_commit": details.pop("code_commit", os.environ.get("CODE_COMMIT")),
+        "artifact_version": details.pop("artifact_version", "1.0.0"),
+        "schema_version": details.pop("schema_version", None),
+        "rules_version": details.pop("rules_version", None),
+        "config_version": details.pop("config_version", "1.0.0"),
+        "manifest_uri": details.pop("manifest_uri", None),
+        "duration_ms": details.pop("duration_ms", None),
+        "input_count": details.pop("input_count", None),
+        "output_count": details.pop("output_count", None),
+        "clean_count": details.pop("clean_count", None),
+        "quarantine_count": details.pop("quarantine_count", None),
+        "scope_excluded_count": details.pop("scope_excluded_count", None),
+        "reconciliation_diff": details.pop("reconciliation_diff", None),
+        "error_code": details.pop("error_code", None),
+        "reason_codes": details.pop("reason_codes", []),
+        "error_message_safe": details.pop("error_message_safe", None),
+        "retryable": details.pop("retryable", False),
+        "attempt": details.pop("attempt", 1),
+        "max_attempts": details.pop("max_attempts", 1),
+        "rollback_unit": details.pop("rollback_unit", "candidate_run"),
+        "rollback_target_version": details.pop("rollback_target_version", None),
+        "rollback_status": details.pop("rollback_status", None),
+        "failed_table": details.pop("failed_table", None),
+        "failed_dimension": None,
+        "owner": details.pop("owner", "data-engineering-oncall"),
+        "reviewer": details.pop("reviewer", None),
+        "alert_recipients": details.pop("alert_recipients", []),
         **details,
     }
-    print(json.dumps(event, sort_keys=True, default=str), flush=True)
+    encoded = json.dumps(event, sort_keys=True, default=str)
+    print(encoded, flush=True)
+    event_log_path = Path(
+        os.environ.get(
+            "PHASE3_EVENT_LOG_PATH",
+            str(DBT_PROJECT / "target" / "logs" / "phase3_events.jsonl"),
+        )
+    )
+    try:
+        event_log_path.parent.mkdir(parents=True, exist_ok=True)
+        with event_log_path.open("a", encoding="utf-8") as handle:
+            handle.write(encoded + "\n")
+    except OSError as exc:
+        print(
+            f"Warning: could not append secondary JSONL event log ({event_log_path}): {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def send_telegram_alert(message: str) -> None:
+    """Send a safe alert summary to Telegram when configured; never raise on failure."""
+    import urllib.error
+    import urllib.request
+
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = json.dumps({"chat_id": chat_id, "text": message[:3800]}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10):
+            pass
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"Telegram alert delivery failed (non-fatal): {exc}", file=sys.stderr, flush=True)
 
 
 def run_command(args: list[str], stage: str, batch_id: str, airflow_run_id: str) -> None:
@@ -246,9 +338,12 @@ def run_batch(
         )
     m1 = read_successful_m1(batch_id, source_month)
     source_checksum, zone_checksum = manifest_checksums(m1, source_month)
+    candidate_run_id = re.sub(r"[^A-Za-z0-9._-]", "_", airflow_run_id)[:120]
     vars_dict: dict[str, Any] = {
         "source_month": source_month,
         "batch_id": batch_id,
+        "batch_mode": "daily" if batch_id.startswith("daily_") else "monthly",
+        "candidate_run_id": candidate_run_id,
         "source_checksum": source_checksum,
         "zone_lookup_checksum": zone_checksum,
     }
@@ -280,9 +375,16 @@ def run_batch(
             batch_id,
             airflow_run_id,
         )
-        stage = "silver_build"
+        stage = "silver_candidate_build"
         run_command(
-            [dbt, "run", *common, "--select", "silver_trips", "silver_trips_quarantine"],
+            [
+                dbt,
+                "run",
+                *common,
+                "--select",
+                "silver_candidate_trips",
+                "silver_candidate_trips_quarantine",
+            ],
             stage,
             batch_id,
             airflow_run_id,
@@ -346,6 +448,8 @@ def run_batch(
                 zone_checksum,
                 "--dbt-run-id",
                 dbt_run_id,
+                "--candidate-run-id",
+                candidate_run_id,
                 "--airflow-run-id",
                 airflow_run_id,
             ],
@@ -361,8 +465,32 @@ def run_batch(
             / f"run_id={dbt_run_id}"
             / "M2_silver_manifest.json"
         )
-        stage = "m3_m4_publication_evidence"
-        result = publish_m3_m4(m2_path, airflow_run_id, config_path)
+        from scripts.m3_m4_publish import publish_m3, publish_m4
+        from scripts.silver_atomic_publish import atomic_publish
+
+        stage = "m3_candidate_validation"
+        m3_res = publish_m3(m2_path, airflow_run_id, config_path)
+        stage = "silver_atomic_pointer_swap"
+        snapshot_res = atomic_publish(
+            m2_path, Path(m3_res["m3_path"]), airflow_run_id, config_path
+        )
+        stage = "silver_compatibility_views"
+        run_command(
+            [dbt, "run", *common, "--select", "silver_trips", "silver_trips_quarantine"],
+            stage,
+            batch_id,
+            airflow_run_id,
+        )
+        stage = "m4_publication_record"
+        m4_res = publish_m4(
+            m2_path,
+            Path(m3_res["m3_path"]),
+            Path(snapshot_res["manifest_path"]),
+            airflow_run_id,
+            config_path,
+        )
+        m2_data = json.loads(m2_path.read_text(encoding="utf-8"))
+        result = {**m3_res, **m4_res}
         result["source_version"] = source_checksum
         result["rules_version"] = config["dq_rule_version"]
         log_event(
@@ -370,14 +498,27 @@ def run_batch(
             batch_id=batch_id,
             airflow_run_id=airflow_run_id,
             stage="batch_complete",
-            result="PUBLISHED_WITH_DEV_LIMITATION",
-            source_version=source_checksum,
+            result="SUCCESS",
+            source_month=source_month,
+            window_start=scope["start"],
+            window_end=scope["end"],
+            source_sha256=source_checksum,
+            zone_lookup_sha256=zone_checksum,
+            code_commit=m2_data.get("code_commit"),
+            schema_version=m2_data.get("schema_version"),
             rules_version=config["dq_rule_version"],
+            manifest_uri=result["m4_uri"],
+            input_count=m2_data.get("raw_batch_count"),
+            output_count=(m2_data.get("silver_clean_count", 0) + m2_data.get("quarantine_table_count", 0)),
+            clean_count=m2_data.get("silver_clean_count"),
+            quarantine_count=m2_data.get("quarantine_table_count"),
+            scope_excluded_count=m2_data.get("out_of_scope_count"),
+            reconciliation_diff=m2_data.get("reconciliation_variance", {}).get("raw_minus_clean_and_disposition"),
+            duration_ms=int((time.monotonic() - started) * 1000),
             run_id=dbt_run_id,
             m3_uri=result["m3_uri"],
             m4_uri=result["m4_uri"],
-            atomic_pointer_swap=False,
-            duration_seconds=round(time.monotonic() - started, 3),
+            atomic_pointer_swap=True,
         )
         return result
     except Exception:

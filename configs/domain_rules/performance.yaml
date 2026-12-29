@@ -25,6 +25,12 @@ flags:
   - name: "is_speed_outlier"
     condition: "trip_speed_kmh > 160"
     disposition: "retain in Silver; exclude from performance KPIs"
+  - name: "is_distance_valid"
+    condition: "trip_distance_km IS NOT NULL and not is_distance_outlier"
+  - name: "is_duration_valid"
+    condition: "trip_duration_min IS NOT NULL and not is_duration_outlier"
+  - name: "is_speed_valid"
+    condition: "trip_speed_kmh IS NOT NULL and not is_speed_outlier"
   - name: "is_performance_eligible"
     condition: "CORE_CLEAN and none of the three outlier flags"
 

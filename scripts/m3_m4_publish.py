@@ -100,6 +100,16 @@ def publish_m3(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict[st
     )
     created_at = utc_now()
     tables = m2["table_locations"]
+    candidate_tables = m2.get("candidate_locations")
+    if (
+        not isinstance(candidate_tables, dict)
+        or not candidate_tables.get("silver_candidate_trips")
+        or not candidate_tables.get("silver_candidate_trips_quarantine")
+        or not m2.get("candidate_run_id")
+    ):
+        raise ValueError(
+            "M3 requires isolated candidate_locations and candidate_run_id in the M2 manifest"
+        )
 
     m3 = {
         "manifest_type": "M3_CANDIDATE_VALIDATION",
@@ -107,6 +117,7 @@ def publish_m3(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict[st
         "dataset_id": "tlc_yellow",
         "logical_batch_id": batch_id,
         "batch_id": batch_id,
+        "candidate_run_id": m2.get("candidate_run_id", batch_id),
         "source_month": source_month,
         "run_id": run_id,
         "airflow_run_id": airflow_run_id,
@@ -121,17 +132,10 @@ def publish_m3(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict[st
         "dbt_test_status": m2["dbt_test_status"],
         "dbt_test_count": len(m2["dbt_test_statuses"]),
         "reconciliation_variance": m2["reconciliation_variance"],
-        "candidate_locations": {
-            "silver_trips": tables["silver_trips"],
-            "silver_trips_quarantine": tables["silver_trips_quarantine"],
-        },
-        "candidate_isolated": False,
+        "candidate_locations": candidate_tables,
+        "candidate_isolated": True,
         "status": "VALIDATED",
         "created_at_utc": created_at,
-        "limitation": (
-            "DEV Hive models append directly to canonical tables. This manifest records "
-            "validation evidence; it does not represent an isolated candidate snapshot."
-        ),
         "manifest_key": m3_key,
     }
     m3_uri = put_immutable(s3, config["bucket"], m3_key, m3)
@@ -146,20 +150,31 @@ def publish_m3(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict[st
 def publish_m4(
     m2_path: Path,
     m3_path: Path,
+    snapshot_path: Path,
     airflow_run_id: str,
     config_path: Path,
 ) -> dict[str, str]:
     m2 = json.loads(m2_path.read_text(encoding="utf-8"))
     m3 = json.loads(m3_path.read_text(encoding="utf-8"))
+    snapshot = json.loads(snapshot_path.read_text(encoding="utf-8"))
     validate_m2(m2)
     if (
         m3.get("manifest_type") != "M3_CANDIDATE_VALIDATION"
         or m3.get("status") != "VALIDATED"
+        or m3.get("candidate_isolated") is not True
         or m3.get("batch_id") != m2.get("batch_id")
         or m3.get("run_id") != m2.get("pipeline_run_id")
+        or m3.get("candidate_run_id") != m2.get("candidate_run_id")
+        or m3.get("candidate_locations") != m2.get("candidate_locations")
         or m3.get("airflow_run_id") != airflow_run_id
+        or snapshot.get("atomic_pointer_swap") is not True
+        or snapshot.get("safe_atomic_publish_achieved") is not True
+        or snapshot.get("batch_id") != m2.get("batch_id")
+        or snapshot.get("candidate_run_id") != m2.get("candidate_run_id")
+        or snapshot.get("pipeline_run_id") != m2.get("pipeline_run_id")
+        or not snapshot.get("snapshot_location")
     ):
-        raise ValueError("M4 requires the matching validated M3 manifest")
+        raise ValueError("M4 requires matching M2/M3 evidence and a verified atomic snapshot pointer")
     batch_id = str(m2["batch_id"])
     run_id = str(m2["pipeline_run_id"])
     source_month = str(m2["source_month"])
@@ -184,17 +199,22 @@ def publish_m4(
         "rules_version": m2["dq_rule_version"],
         "m2_manifest_key": m2["manifest_key"],
         "m3_manifest_key": m3_key,
+        "snapshot_pointer_table": snapshot["pointer_table"],
+        "snapshot_location": snapshot["snapshot_location"],
+        "snapshot_row_count": snapshot["snapshot_row_count"],
         "published_locations": {
             "silver_trips": tables["silver_trips"],
             "silver_trips_quarantine": tables["silver_trips_quarantine"],
+            "snapshot_pointer": snapshot["pointer_table"],
         },
         "status": "PUBLISHED",
-        "publication_mode": "direct_hive_append",
-        "atomic_pointer_swap": False,
+        "publication_mode": snapshot["publication_mode"],
+        "atomic_pointer_swap": True,
+        "safe_atomic_publish_achieved": True,
         "published_at_utc": utc_now(),
-        "limitation": (
-            "Publication is recorded after successful validation, but the current DEV "
-            "Hive append is not an atomic candidate-to-published pointer swap."
+        "note": (
+            "Clean and Quarantine were written into one immutable snapshot; one Glue "
+            "catalog pointer update committed both dispositions together."
         ),
         "manifest_key": m4_key,
     }
@@ -215,17 +235,37 @@ def publish_m4(
 
 
 def publish_m3_m4(m2_path: Path, airflow_run_id: str, config_path: Path) -> dict[str, str]:
-    """Compatibility wrapper for callers that publish both evidence records together."""
+    """Publish M3, atomically switch the snapshot pointer, then write M4."""
     m3 = publish_m3(m2_path, airflow_run_id, config_path)
-    return publish_m4(m2_path, Path(m3["m3_path"]), airflow_run_id, config_path)
+    try:
+        from scripts.silver_atomic_publish import atomic_publish
+    except ModuleNotFoundError:
+        from silver_atomic_publish import atomic_publish
+
+    snapshot = atomic_publish(m2_path, Path(m3["m3_path"]), airflow_run_id, config_path)
+    return publish_m4(
+        m2_path,
+        Path(m3["m3_path"]),
+        Path(snapshot["manifest_path"]),
+        airflow_run_id,
+        config_path,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Publish M3 validation evidence and an M4 DEV publication record."
+        description="Publish M3 validation evidence and/or M4 publication record."
     )
     parser.add_argument("--m2-manifest", type=Path, required=True)
+    parser.add_argument("--m3-manifest", type=Path)
+    parser.add_argument("--snapshot-manifest", type=Path)
     parser.add_argument("--airflow-run-id", required=True)
+    parser.add_argument(
+        "--stage",
+        choices=("both", "m3", "m4"),
+        default="both",
+        help="Publish only M3, only M4 (requires --m3-manifest), or both.",
+    )
     parser.add_argument(
         "--config",
         type=Path,
@@ -233,13 +273,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        result = publish_m3_m4(args.m2_manifest, args.airflow_run_id, args.config)
+        if args.stage == "m3":
+            result = publish_m3(args.m2_manifest, args.airflow_run_id, args.config)
+            print(f"M3 candidate validation manifest: {result['m3_uri']}")
+        elif args.stage == "m4":
+            if not args.m3_manifest or not args.snapshot_manifest:
+                raise ValueError("--m3-manifest and --snapshot-manifest are required for M4")
+            result = publish_m4(
+                args.m2_manifest,
+                args.m3_manifest,
+                args.snapshot_manifest,
+                args.airflow_run_id,
+                args.config,
+            )
+            print(f"M4 publication record: {result['m4_uri']}")
+        else:
+            result = publish_m3_m4(args.m2_manifest, args.airflow_run_id, args.config)
+            print(f"M3 candidate validation manifest: {result['m3_uri']}")
+            print(f"M4 publication record: {result['m4_uri']}")
     except Exception as exc:  # noqa: BLE001 - CLI diagnostic
         print(f"M3/M4 publication failed: {exc}", file=sys.stderr)
         return 1
-    print(f"M3 candidate validation manifest: {result['m3_uri']}")
-    print(f"M4 publication record: {result['m4_uri']}")
-    print("M4 records DEV Hive publication; atomic pointer publication is not implemented.")
     return 0
 
 

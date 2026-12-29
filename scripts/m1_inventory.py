@@ -443,11 +443,16 @@ def build_manifest(
     batch_scope_row_count = _parse_integer(scope_values[0], "batch scope row_count")
 
     if trip_row_count <= 0:
-        raise RuntimeError("Trip source row_count must be greater than zero")
-    if zone_row_count <= 0 or null_ids != 0 or distinct_ids != zone_row_count:
+        raise RuntimeError("COM-SCHEMA-01: Trip source row_count must be greater than zero")
+    if batch_scope_row_count <= 0:
         raise RuntimeError(
-            "Zone lookup gate failed: require rows > 0, no null IDs, "
-            "and distinct IDs equal total rows"
+            "COM-SCHEMA-01: batch_scope_row_count must be greater than zero "
+            f"(empty batch scope for {batch_id})"
+        )
+    if zone_row_count != 265 or null_ids != 0 or distinct_ids != 265:
+        raise RuntimeError(
+            "Zone lookup gate failed: require exactly 265 rows, "
+            "265 distinct IDs, and no null IDs"
         )
 
     timestamp = created_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -457,6 +462,7 @@ def build_manifest(
         "manifest_type": "M1_LANDING",
         "manifest_version": "1.0",
         "batch_id": batch_id,
+        "batch_mode": "daily" if batch_id.startswith("daily_") else "monthly",
         "pipeline_run_id": f"m1_{batch_id}_{run_stamp}",
         "airflow_run_id": airflow_run_id,
         "source_month": source_month,
@@ -466,6 +472,7 @@ def build_manifest(
             "policy": scope["policy"],
             "include_unassigned": scope["include_unassigned"],
             "row_count": batch_scope_row_count,
+            "is_valid_nonempty": True,
             "query_id": (
                 batch_scope_query["query_id"] if batch_scope_query else trip_query["query_id"]
             ),
