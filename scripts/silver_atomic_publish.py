@@ -42,11 +42,45 @@ def varchar_type(type_name: str) -> bool:
     )
 
 
-def merged_type(left: str, right: str) -> str:
-    if left.lower() in {"string", "varchar"} or right.lower() in {"string", "varchar"}:
-        return "string"
-    sizes = [int(value) for value in re.findall(r"\d+", left + " " + right)]
-    return f"varchar({max(sizes)})" if sizes else "varchar"
+INTEGER_TYPE_RANK = {
+    "tinyint": 0,
+    "smallint": 1,
+    "int": 2,
+    "integer": 2,
+    "bigint": 3,
+}
+FLOAT_TYPE_RANK = {"real": 0, "float": 0, "double": 1}
+
+
+def merged_type(left: str, right: str) -> str | None:
+    left_lower = left.strip().lower()
+    right_lower = right.strip().lower()
+    if left_lower == right_lower:
+        return left
+    if varchar_type(left) or varchar_type(right):
+        return "string" if varchar_type(left) and varchar_type(right) else None
+    if left_lower in INTEGER_TYPE_RANK and right_lower in INTEGER_TYPE_RANK:
+        rank = max(INTEGER_TYPE_RANK[left_lower], INTEGER_TYPE_RANK[right_lower])
+        return ("tinyint", "smallint", "integer", "bigint")[rank]
+    if left_lower in FLOAT_TYPE_RANK and right_lower in FLOAT_TYPE_RANK:
+        return "double" if max(FLOAT_TYPE_RANK[left_lower], FLOAT_TYPE_RANK[right_lower]) else "real"
+    decimal_pattern = r"decimal\((\d+)\s*,\s*(\d+)\)"
+    left_decimal = re.fullmatch(decimal_pattern, left_lower)
+    right_decimal = re.fullmatch(decimal_pattern, right_lower)
+    if left_decimal and right_decimal:
+        left_precision, left_scale = map(int, left_decimal.groups())
+        right_precision, right_scale = map(int, right_decimal.groups())
+        scale = max(left_scale, right_scale)
+        integer_digits = max(left_precision - left_scale, right_precision - right_scale)
+        precision = integer_digits + scale
+        if precision <= 38:
+            return f"decimal({precision},{scale})"
+    return None
+
+
+def can_cast_to_widened_type(source_type: str, target_type: str) -> bool:
+    merged = merged_type(source_type, target_type)
+    return merged is not None and merged.lower() == target_type.strip().lower()
 
 
 def athena_type(type_name: str) -> str:
@@ -95,7 +129,7 @@ def select_projection(
         source_type = source_schema.get(name)
         if source_type is None:
             expressions.append(f"cast(null as {athena_type(target_type)}) as {quoted}")
-        elif source_type.lower() != target_type.lower() and varchar_type(source_type) and varchar_type(target_type):
+        elif source_type.lower() != target_type.lower() and can_cast_to_widened_type(source_type, target_type):
             expressions.append(f"cast({alias}.{quoted} as {athena_type(target_type)}) as {quoted}")
         elif source_type.lower() != target_type.lower():
             raise RuntimeError(
@@ -272,16 +306,16 @@ def _atomic_publish_locked(
         source_schemas.extend((legacy_clean_schema, legacy_quarantine_schema))
     for source_schema in source_schemas:
         for name, type_name in source_schema.items():
-            if (
-                name in target_schema
-                and target_schema[name].lower() != type_name.lower()
-                and not (varchar_type(target_schema[name]) and varchar_type(type_name))
-            ):
-                raise RuntimeError(f"Schema change for {name} needs an approved migration")
             if name not in target_schema:
                 target_schema[name] = type_name
-            elif varchar_type(target_schema[name]) and varchar_type(type_name):
-                target_schema[name] = merged_type(target_schema[name], type_name)
+            elif target_schema[name].lower() != type_name.lower():
+                widened = merged_type(target_schema[name], type_name)
+                if widened is None:
+                    raise RuntimeError(
+                        f"Schema change for {name} needs an approved migration: "
+                        f"{target_schema[name]} vs {type_name}"
+                    )
+                target_schema[name] = widened
     target_schema.setdefault("quarantine_record_id", "varchar")
     target_schema.setdefault("dq_scope_reason", "varchar")
     target_schema["publication_disposition"] = "varchar"
