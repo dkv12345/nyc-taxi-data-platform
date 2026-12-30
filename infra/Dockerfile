@@ -19,3 +19,9 @@ RUN pip install --no-cache-dir \
     pyyaml \
     apache-airflow-providers-amazon \
     --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-2.9.3/constraints-3.11.txt"
+
+# The Airflow 2.9 constraints pin botocore before S3 conditional PutObject
+# parameters were modeled. The atomic Silver lease needs IfNoneMatch/IfMatch.
+RUN pip install --no-cache-dir --upgrade \
+    "boto3>=1.36.5,<1.37.0" \
+    "botocore>=1.36.5,<1.37.0"
