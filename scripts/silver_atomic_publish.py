@@ -42,6 +42,10 @@ def varchar_type(type_name: str) -> bool:
     )
 
 
+def array_type(type_name: str) -> bool:
+    return type_name.strip().lower().startswith("array<") and type_name.strip().endswith(">")
+
+
 INTEGER_TYPE_RANK = {
     "tinyint": 0,
     "smallint": 1,
@@ -81,6 +85,17 @@ def merged_type(left: str, right: str) -> str | None:
 def can_cast_to_widened_type(source_type: str, target_type: str) -> bool:
     merged = merged_type(source_type, target_type)
     return merged is not None and merged.lower() == target_type.strip().lower()
+
+
+def merged_column_type(name: str, left: str, right: str) -> str | None:
+    # BRD v1.1 defines dq_reason_codes as a pipe-delimited string. Candidate
+    # Glue tables created by an earlier run can retain an array-typed column.
+    if name == "dq_reason_codes" and (
+        (varchar_type(left) and array_type(right))
+        or (array_type(left) and varchar_type(right))
+    ):
+        return "string"
+    return merged_type(left, right)
 
 
 def athena_type(type_name: str) -> str:
@@ -129,6 +144,8 @@ def select_projection(
         source_type = source_schema.get(name)
         if source_type is None:
             expressions.append(f"cast(null as {athena_type(target_type)}) as {quoted}")
+        elif name == "dq_reason_codes" and array_type(source_type) and varchar_type(target_type):
+            expressions.append(f"array_join({alias}.{quoted}, '|') as {quoted}")
         elif source_type.lower() != target_type.lower() and can_cast_to_widened_type(source_type, target_type):
             expressions.append(f"cast({alias}.{quoted} as {athena_type(target_type)}) as {quoted}")
         elif source_type.lower() != target_type.lower():
@@ -309,13 +326,15 @@ def _atomic_publish_locked(
             if name not in target_schema:
                 target_schema[name] = type_name
             elif target_schema[name].lower() != type_name.lower():
-                widened = merged_type(target_schema[name], type_name)
+                widened = merged_column_type(name, target_schema[name], type_name)
                 if widened is None:
                     raise RuntimeError(
                         f"Schema change for {name} needs an approved migration: "
                         f"{target_schema[name]} vs {type_name}"
                     )
                 target_schema[name] = widened
+    if array_type(target_schema.get("dq_reason_codes", "")):
+        target_schema["dq_reason_codes"] = "string"
     target_schema.setdefault("quarantine_record_id", "varchar")
     target_schema.setdefault("dq_scope_reason", "varchar")
     target_schema["publication_disposition"] = "varchar"
