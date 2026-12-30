@@ -8,36 +8,11 @@ from airflow import DAG
 from airflow.models.baseoperator import chain
 from airflow.operators.bash import BashOperator
 from airflow.operators.empty import EmptyOperator
-from airflow.operators.python import BranchPythonOperator, PythonOperator
+from airflow.operators.python import BranchPythonOperator
 from airflow.operators.trigger_dagrun import TriggerDagRunOperator
 from sqlalchemy import text
 
 from phase3_state_store import Phase3StateStore
-
-
-def require_daily_may_01_published() -> None:
-    store = Phase3StateStore(os.environ["PHASE3_STATE_DB_CONN"])
-    try:
-        with store.engine.connect() as connection:
-            status = connection.execute(
-                text(
-                    "SELECT status FROM phase3_batch_state "
-                    "WHERE dataset_id = :dataset_id "
-                    "AND logical_batch_id = :batch_id"
-                ),
-                {
-                    "dataset_id": "tlc_yellow",
-                    "batch_id": "daily_2025-05-01",
-                },
-            ).scalar_one_or_none()
-    finally:
-        store.close()
-
-    if status != "PUBLISHED":
-        raise RuntimeError(
-            "daily_2025-05-01 must be PUBLISHED before the May backfill can start; "
-            f"current state is {status or 'MISSING'}"
-        )
 
 
 def choose_daily_batch_path(day: int, **_: object) -> str:
@@ -64,7 +39,7 @@ def choose_daily_batch_path(day: int, **_: object) -> str:
 with DAG(
     dag_id="phase3_may_daily_backfill",
     description=(
-        "Run daily_2025-05-02 through daily_2025-05-31 sequentially, "
+        "Run daily_2025-05-01 through daily_2025-05-31 sequentially, "
         "waiting for each detailed Silver batch DAG to finish successfully."
     ),
     start_date=pendulum.datetime(2025, 5, 1, tz="America/New_York"),
@@ -99,13 +74,8 @@ with DAG(
         execution_timeout=timedelta(minutes=30),
     )
 
-    day_01_checkpoint = PythonOperator(
-        task_id="require_daily_01_published",
-        python_callable=require_daily_may_01_published,
-    )
-
     ordered_batch_tasks: list[EmptyOperator | BranchPythonOperator] = []
-    for day in range(2, 32):
+    for day in range(1, 32):
         branch = BranchPythonOperator(
             task_id=f"check_batch_{day:02d}",
             python_callable=choose_daily_batch_path,
@@ -139,6 +109,5 @@ with DAG(
         trigger >> join
         ordered_batch_tasks.extend([branch, join])
 
-    preflight >> day_01_checkpoint
-    chain(day_01_checkpoint, *ordered_batch_tasks)
+    chain(preflight, *ordered_batch_tasks)
 

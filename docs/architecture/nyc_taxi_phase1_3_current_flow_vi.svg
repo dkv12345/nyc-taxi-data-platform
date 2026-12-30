@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1260" viewBox="0 0 1920 1260" role="img" aria-labelledby="title desc">
+<title id="title">NYC Taxi Data Platform — luồng hiện tại Phase 1–3 đến Silver</title>
+<desc id="desc">Sơ đồ kiến trúc hiện tại từ TLC S3 qua Airflow, M1, dbt/Athena, DQ, reconciliation, atomic publish và manifest M4.</desc>
+<defs>
+  <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#49627f"/></marker>
+  <marker id="redarrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#c83737"/></marker>
+  <style>
+    text{font-family:Arial,'Segoe UI',sans-serif;fill:#172b4d}.title{font-size:27px;font-weight:700;fill:#fff}.subtitle{font-size:15px;fill:#dbeafe}.lane{font-size:17px;font-weight:700}.h{font-size:16px;font-weight:700}.body{font-size:13px;fill:#344861}.small{font-size:12px;fill:#465a70}.tiny{font-size:11px;fill:#465a70}.white{fill:#fff}.box{stroke-width:1.5}.line{stroke:#49627f;stroke-width:2;fill:none;marker-end:url(#arrow)}.dashed{stroke-dasharray:7 6}.err{stroke:#c83737;stroke-width:2;fill:none;marker-end:url(#redarrow)}
+  </style>
+</defs>
+<rect width="1920" height="1260" fill="#f7f9fc"/>
+<rect x="24" y="18" width="1872" height="66" rx="13" fill="#1d3b63"/>
+<text x="960" y="48" text-anchor="middle" class="title">NYC TAXI DATA PLATFORM | LUỒNG HIỆN TẠI PHASE 1–3: INGESTION → SILVER</text>
+<text x="960" y="70" text-anchor="middle" class="subtitle">Phạm vi sơ đồ: đến hết publish Silver Candidate / Published Snapshot • chưa gồm Gold</text>
+
+<!-- Shared platform strip -->
+<rect x="72" y="104" width="1776" height="75" rx="12" fill="#e8eef6" stroke="#b8c8da"/>
+<text x="960" y="130" text-anchor="middle" class="h">CONTROL PLANE &amp; SHARED SERVICES</text>
+<text x="110" y="154" class="body"><tspan font-weight="700">Airflow trên EC2 / Docker</tspan><tspan> • schedule=None, chạy manual/backfill • task order, retry=0, log và điều phối từng batch</tspan></text>
+<text x="1090" y="154" class="body"><tspan font-weight="700">IAM instance role</tspan><tspan> • S3 / Glue / Athena / SNS access</tspan></text>
+<text x="110" y="173" class="small">Trạng thái batch + lock: Postgres Airflow / phase3_batch_state  |  dbt chạy Athena SQL, không dùng Lambda hay Step Functions</text>
+
+<!-- Lanes -->
+<g>
+  <rect x="30" y="204" width="255" height="536" rx="14" fill="#edf4fb" stroke="#b2c7df"/>
+  <rect x="300" y="204" width="260" height="536" rx="14" fill="#fff0df" stroke="#e5b879"/>
+  <rect x="575" y="204" width="345" height="536" rx="14" fill="#e9f1ff" stroke="#a9bee7"/>
+  <rect x="935" y="204" width="310" height="536" rx="14" fill="#fff5df" stroke="#e4c16b"/>
+  <rect x="1260" y="204" width="300" height="536" rx="14" fill="#e9f5ec" stroke="#9cc9a8"/>
+  <rect x="1575" y="204" width="315" height="536" rx="14" fill="#f0ebfa" stroke="#b9a8dd"/>
+  <text x="157" y="233" text-anchor="middle" class="lane">01 | SOURCE &amp; LANDING</text>
+  <text x="430" y="233" text-anchor="middle" class="lane">02 | BRONZE / M1</text>
+  <text x="747" y="233" text-anchor="middle" class="lane">03 | TRANSFORM + DQ</text>
+  <text x="1090" y="233" text-anchor="middle" class="lane">04 | GATE + RECON</text>
+  <text x="1410" y="233" text-anchor="middle" class="lane">05 | SILVER CANDIDATE</text>
+  <text x="1732" y="233" text-anchor="middle" class="lane">06 | SAFE PUBLISH</text>
+</g>
+
+<!-- Source -->
+<rect x="53" y="270" width="209" height="102" rx="10" fill="#fff" stroke="#83a4c8" class="box"/>
+<text x="157" y="296" text-anchor="middle" class="h">TLC Yellow Taxi</text>
+<text x="157" y="319" text-anchor="middle" class="body">Monthly Parquet trên S3</text>
+<text x="157" y="341" text-anchor="middle" class="small">source_month = YYYY-MM</text>
+<text x="157" y="359" text-anchor="middle" class="small">daily T5 vẫn đọc source_month 2025-05</text>
+<rect x="53" y="401" width="209" height="88" rx="10" fill="#fff" stroke="#83a4c8" class="box"/>
+<text x="157" y="427" text-anchor="middle" class="h">Taxi zone lookup</text>
+<text x="157" y="450" text-anchor="middle" class="body">S3 reference file • 265 IDs</text>
+<text x="157" y="471" text-anchor="middle" class="small">checksum/version được pin vào run</text>
+<rect x="53" y="526" width="209" height="143" rx="10" fill="#e4edf8" stroke="#83a4c8" class="box"/>
+<text x="157" y="552" text-anchor="middle" class="h">Input đã có trên S3</text>
+<text x="71" y="579" class="body">• Source bất biến; không sửa raw</text>
+<text x="71" y="602" class="body">• Không kéo API trực tiếp trong DAG</text>
+<text x="71" y="625" class="body">• M1 lưu URI, tháng, SHA-256,</text>
+<text x="83" y="646" class="body">ETag, bytes và row count</text>
+
+<!-- Bronze/M1 -->
+<rect x="323" y="270" width="214" height="132" rx="10" fill="#fff" stroke="#d9a55d" class="box"/>
+<text x="430" y="296" text-anchor="middle" class="h">M1 | Landing inventory</text>
+<text x="341" y="321" class="body">1. Liệt kê source object</text>
+<text x="341" y="344" class="body">2. Kiểm tra file / checksum</text>
+<text x="341" y="367" class="body">3. Tạo manifest theo batch</text>
+<text x="341" y="389" class="small">S3 artifacts/manifests/m1</text>
+<rect x="323" y="432" width="214" height="125" rx="10" fill="#fff" stroke="#d9a55d" class="box"/>
+<text x="430" y="458" text-anchor="middle" class="h">Batch identity + lock</text>
+<text x="341" y="483" class="body">logical_batch_id: hist_YYYY-MM</text>
+<text x="341" y="506" class="body">hoặc daily_YYYY-MM-DD</text>
+<text x="341" y="529" class="body">run_id riêng mỗi lần thực thi</text>
+<text x="341" y="549" class="small">Postgres state + distributed lock</text>
+<rect x="323" y="586" width="214" height="82" rx="10" fill="#fff9ef" stroke="#d9a55d" class="box"/>
+<text x="430" y="612" text-anchor="middle" class="h">Fail-fast đầu vào</text>
+<text x="341" y="636" class="small">File / manifest thiếu, checksum sai,</text>
+<text x="341" y="654" class="small">schema/lookup rỗng → dừng batch</text>
+
+<!-- Transform & DQ -->
+<rect x="598" y="270" width="299" height="110" rx="10" fill="#fff" stroke="#8ba8dc" class="box"/>
+<text x="747" y="296" text-anchor="middle" class="h">dbt models trên Athena</text>
+<text x="616" y="321" class="body">• Structural/schema contract</text>
+<text x="616" y="344" class="body">• Cast, chuẩn hóa và map zone</text>
+<text x="616" y="367" class="small">run vars: batch, tháng, source + lookup hash</text>
+<rect x="598" y="409" width="299" height="132" rx="10" fill="#fff" stroke="#8ba8dc" class="box"/>
+<text x="747" y="435" text-anchor="middle" class="h">Row classifier | Lớp 1 + flags</text>
+<text x="616" y="460" class="body">• CLEAN: pass core checks</text>
+<text x="616" y="483" class="body">• QUARANTINE: core NULL/FK/scope fail</text>
+<text x="616" y="506" class="body">• KEEP + FLAG: anomaly, vẫn giữ Clean</text>
+<text x="616" y="528" class="small">DQ reason_code + rule_id + rule_version</text>
+<rect x="598" y="570" width="299" height="110" rx="10" fill="#edf4ff" stroke="#8ba8dc" class="box"/>
+<text x="747" y="596" text-anchor="middle" class="h">Đúng mapping BRD đã chốt</text>
+<text x="616" y="621" class="small">PAYMENT NULL: giữ Clean; loại khỏi KPI</text>
+<text x="616" y="641" class="small">Financial với PAY_NON_REV (Lớp 2)</text>
+<text x="616" y="662" class="small">AMT&gt;1000: fare OR total; DUP: flag</text>
+
+<!-- Gate -->
+<rect x="958" y="270" width="264" height="121" rx="10" fill="#fff" stroke="#d7ae4e" class="box"/>
+<text x="1090" y="296" text-anchor="middle" class="h">Structural contract</text>
+<text x="977" y="321" class="body">Schema / cột bắt buộc / lookup</text>
+<text x="977" y="344" class="body">đúng, file có dữ liệu và đúng tháng</text>
+<text x="977" y="370" class="small">Không đạt → FAIL, không publish</text>
+<rect x="958" y="420" width="264" height="185" rx="10" fill="#fff" stroke="#d7ae4e" class="box"/>
+<text x="1090" y="446" text-anchor="middle" class="h">DQ publish gate</text>
+<text x="977" y="471" class="body">BRD: unique quarantine / Raw batch</text>
+<text x="977" y="492" class="small">mỗi row chỉ đếm một lần</text>
+<text x="977" y="519" class="body">&gt;7% WARNING • &gt;10% monthly BLOCK</text>
+<text x="977" y="542" class="body">&gt;15% daily T5 BLOCK</text>
+<text x="977" y="564" class="small">core NULL/FK &gt;1% → BLOCK</text>
+<text x="977" y="584" class="tiny">Code hiện dùng disposition != CORE_CLEAN;</text>
+<text x="977" y="599" class="tiny">SCOPE_EXCLUDED có thể được tính vào rate.</text>
+<rect x="958" y="625" width="264" height="77" rx="10" fill="#fff" stroke="#d7ae4e" class="box"/>
+<text x="1090" y="651" text-anchor="middle" class="h">Reconciliation</text>
+<text x="977" y="675" class="small">Raw = Clean + disposition • diff = 0</text>
+<text x="977" y="693" class="small">0 join fan-out + monetary checks</text>
+
+<!-- Candidate -->
+<rect x="1283" y="270" width="254" height="127" rx="10" fill="#fff" stroke="#83b892" class="box"/>
+<text x="1410" y="296" text-anchor="middle" class="h">Silver Candidate</text>
+<text x="1301" y="321" class="body">• Clean / flagged-keep</text>
+<text x="1301" y="344" class="body">• Quarantine + reason codes</text>
+<text x="1301" y="367" class="body">• Scope-excluded disposition</text>
+<text x="1301" y="389" class="small">tagged logical_batch_id + run_id</text>
+<rect x="1283" y="431" width="254" height="125" rx="10" fill="#fff" stroke="#83b892" class="box"/>
+<text x="1410" y="457" text-anchor="middle" class="h">Contract test suite</text>
+<text x="1301" y="482" class="body">31 dbt tests; chạy tuần tự</text>
+<text x="1301" y="505" class="body">source / DQ / Silver / manifests</text>
+<text x="1301" y="528" class="small">Tất cả pass mới qua reconciliation</text>
+<rect x="1283" y="590" width="254" height="90" rx="10" fill="#f3fbf4" stroke="#83b892" class="box"/>
+<text x="1410" y="616" text-anchor="middle" class="h">Candidate chưa phải Published</text>
+<text x="1301" y="641" class="small">M2: reconciliation manifest</text>
+<text x="1301" y="662" class="small">M3: candidate validation manifest</text>
+
+<!-- Safe publish -->
+<rect x="1598" y="270" width="269" height="137" rx="10" fill="#fff" stroke="#aa95d1" class="box"/>
+<text x="1732" y="296" text-anchor="middle" class="h">Atomic Silver publish</text>
+<text x="1617" y="321" class="body">1. Ghi complete snapshot version</text>
+<text x="1617" y="344" class="body">2. Verify row count / manifest</text>
+<text x="1617" y="367" class="body">3. Một Glue pointer swap</text>
+<text x="1617" y="390" class="small">single_glue_pointer_swap = true</text>
+<rect x="1598" y="441" width="269" height="104" rx="10" fill="#fff" stroke="#aa95d1" class="box"/>
+<text x="1732" y="467" text-anchor="middle" class="h">M4 | Published evidence</text>
+<text x="1617" y="492" class="body">Snapshot URI + PASS + counts</text>
+<text x="1617" y="515" class="body">run/batch + publication timestamp</text>
+<text x="1617" y="537" class="small">checkpoint chỉ tiến sau M4 verify</text>
+<rect x="1598" y="580" width="269" height="100" rx="10" fill="#f7f3fd" stroke="#aa95d1" class="box"/>
+<text x="1732" y="606" text-anchor="middle" class="h">Silver consumption surface</text>
+<text x="1617" y="631" class="body">Glue published snapshot pointer</text>
+<text x="1617" y="654" class="small">Clean + quarantine views / tables</text>
+<text x="1617" y="673" class="small">Gold và Data Mart ngoài phạm vi</text>
+
+<!-- Main arrows -->
+<path d="M262 318 H323" class="line"/><path d="M537 335 H598" class="line"/><path d="M897 335 H958" class="line"/><path d="M1222 335 H1283" class="line"/><path d="M1537 335 H1598" class="line"/>
+<text x="291" y="308" text-anchor="middle" class="tiny">M1</text><text x="568" y="325" text-anchor="middle" class="tiny">resolved run spec</text><text x="927" y="325" text-anchor="middle" class="tiny">DQ output</text><text x="1252" y="325" text-anchor="middle" class="tiny">PASS</text><text x="1567" y="325" text-anchor="middle" class="tiny">swap</text>
+<path d="M262 446 H289 V373 H598" class="line dashed"/><text x="428" y="393" class="tiny">lookup reference</text>
+<path d="M897 475 H928 V491 H958" class="line"/><path d="M1222 491 H1283" class="line"/><path d="M1537 491 H1598" class="line"/>
+<text x="930" y="464" text-anchor="middle" class="tiny">classified rows</text><text x="1252" y="480" text-anchor="middle" class="tiny">candidate + metrics</text><text x="1568" y="480" text-anchor="middle" class="tiny">M2 + M3 passed</text>
+<path d="M1090 605 V625" class="line"/>
+<path d="M1732 545 V580" class="line"/>
+
+<!-- Failure path -->
+<rect x="64" y="774" width="1792" height="90" rx="12" fill="#fdecec" stroke="#df8585" stroke-width="1.5"/>
+<text x="960" y="801" text-anchor="middle" class="h" fill="#922b2b">FAIL / BLOCK BATCH — giữ nguyên dữ liệu Raw và Silver pointer đang publish</text>
+<text x="960" y="827" text-anchor="middle" class="body">Structural / checksum / lookup / reconciliation diff ≠ 0 / core NULL-FK &gt;1% / ngưỡng quarantine vượt → không swap pointer, không advance checkpoint, DAG FAILED</text>
+<text x="960" y="849" text-anchor="middle" class="small">Quarantine record được lưu để điều tra; lỗi batch có thể phát cảnh báo SNS nếu topic được cấu hình</text>
+<path d="M430 668 V758 H490 V774" class="err dashed"/><path d="M1090 680 V748 H960 V774" class="err dashed"/><path d="M1410 556 V746 H1300 V774" class="err dashed"/><path d="M1732 407 V744 H1500 V774" class="err dashed"/>
+
+<!-- Orchestration row -->
+<rect x="24" y="887" width="1872" height="48" rx="10" fill="#1d3b63"/>
+<text x="960" y="918" text-anchor="middle" class="title" style="font-size:19px">AIRFLOW DAG: phase3_silver_batch  |  RUN THE BATCH IN THIS ORDER</text>
+<g>
+ <rect x="35" y="958" width="211" height="84" rx="10" fill="#e5f1fa" stroke="#7ba7ca"/><text x="140" y="982" text-anchor="middle" class="h">1. Validate + lock</text><text x="140" y="1005" text-anchor="middle" class="small">validate_batch_request</text><text x="140" y="1025" text-anchor="middle" class="small">acquire_batch_lock</text>
+ <rect x="265" y="958" width="211" height="84" rx="10" fill="#fff0df" stroke="#d9a55d"/><text x="370" y="982" text-anchor="middle" class="h">2. Inventory</text><text x="370" y="1005" text-anchor="middle" class="small">ensure M1 + validate hashes</text><text x="370" y="1025" text-anchor="middle" class="small">resolve run checksums</text>
+ <rect x="495" y="958" width="211" height="84" rx="10" fill="#e9f1ff" stroke="#8ba8dc"/><text x="600" y="982" text-anchor="middle" class="h">3. DQ + candidate</text><text x="600" y="1005" text-anchor="middle" class="small">build gate → test gate</text><text x="600" y="1025" text-anchor="middle" class="small">build Silver candidate</text>
+ <rect x="725" y="958" width="211" height="84" rx="10" fill="#e9f1ff" stroke="#8ba8dc"/><text x="830" y="982" text-anchor="middle" class="h">4. Contract tests</text><text x="830" y="1005" text-anchor="middle" class="small">source/Bronze → DQ → Silver</text><text x="830" y="1025" text-anchor="middle" class="small">aggregate: exactly 31 pass</text>
+ <rect x="955" y="958" width="211" height="84" rx="10" fill="#fff5df" stroke="#d7ae4e"/><text x="1060" y="982" text-anchor="middle" class="h">5. Reconcile</text><text x="1060" y="1005" text-anchor="middle" class="small">publish M2 + validate M3</text><text x="1060" y="1025" text-anchor="middle" class="small">only after tests pass</text>
+ <rect x="1185" y="958" width="211" height="84" rx="10" fill="#e9f5ec" stroke="#83b892"/><text x="1290" y="982" text-anchor="middle" class="h">6. Promote</text><text x="1290" y="1005" text-anchor="middle" class="small">atomic snapshot + pointer swap</text><text x="1290" y="1025" text-anchor="middle" class="small">old pointer remains until swap</text>
+ <rect x="1415" y="958" width="211" height="84" rx="10" fill="#f0ebfa" stroke="#aa95d1"/><text x="1520" y="982" text-anchor="middle" class="h">7. M4 + checkpoint</text><text x="1520" y="1005" text-anchor="middle" class="small">verify publish evidence</text><text x="1520" y="1025" text-anchor="middle" class="small">then advance checkpoint</text>
+ <rect x="1645" y="958" width="240" height="84" rx="10" fill="#f4f6f8" stroke="#aab5c0"/><text x="1765" y="982" text-anchor="middle" class="h">Run mode</text><text x="1765" y="1005" text-anchor="middle" class="small">monthly hist_YYYY-MM</text><text x="1765" y="1025" text-anchor="middle" class="small">daily_YYYY-MM-DD</text>
+ <path d="M246 1000 H265 M476 1000 H495 M706 1000 H725 M936 1000 H955 M1166 1000 H1185 M1396 1000 H1415 M1626 1000 H1645" class="line"/>
+</g>
+
+<rect x="35" y="1065" width="1200" height="142" rx="12" fill="#e7f4f6" stroke="#8ebdc4"/>
+<text x="635" y="1092" text-anchor="middle" class="h">BACKFILL DAILY T5 | phase3_may_daily_backfill</text>
+<text x="58" y="1118" class="body">• Chạy nối tiếp ngày 01–31; không yêu cầu ngày nào Published trước khi bắt đầu.</text>
+<text x="58" y="1142" class="body">• Mỗi ngày gọi phase3_silver_batch với batch_id daily_2025-05-DD và source_month=2025-05.</text>
+<text x="58" y="1166" class="body">• Nếu state đã PUBLISHED thì skip batch đó; nếu chưa thì trigger DAG con và chờ success.</text>
+<text x="58" y="1190" class="small">Hai DAG đều schedule=None: hiện là manual/backfill orchestration, không tự chạy lịch ngày.</text>
+
+<rect x="1254" y="1065" width="631" height="142" rx="12" fill="#f0ebfa" stroke="#b9a8dd"/>
+<text x="1569" y="1092" text-anchor="middle" class="h">AUDIT / RUN EVIDENCE</text>
+<text x="1277" y="1118" class="body">• M1 source manifest → M2 reconciliation → M3 candidate → M4 published</text>
+<text x="1277" y="1142" class="body">• batch_id + run_id + checksum + row counts + DQ disposition + status</text>
+<text x="1277" y="1166" class="body">• Airflow task logs + phase3_events.jsonl; SNS failure alert nếu cấu hình</text>
+<text x="1277" y="1190" class="small">Mỗi manifest là audit evidence; checkpoint chỉ tiến sau verified Silver publish.</text>
+
+<text x="960" y="1236" text-anchor="middle" class="tiny">NYC Taxi • Phase 1–3 • Current implementation view • Silver endpoint • 2026-12-30</text>
+</svg>
