@@ -24,7 +24,13 @@ models:
   - name: silver_candidate_trips
     columns:
       - name: trip_id
-        data_tests: [not_null, unique]
+        data_tests:
+          - not_null
+          - unique:
+              config:
+                where: >-
+                  batch_id = '{{ var("batch_id") }}'
+                  and pipeline_run_id = '{{ var("candidate_run_id") }}'
       - name: batch_id
         data_tests: [not_null]
       - name: dq_rule_version
@@ -41,7 +47,13 @@ models:
   - name: silver_candidate_trips_quarantine
     columns:
       - name: quarantine_record_id
-        data_tests: [not_null, unique]
+        data_tests:
+          - not_null
+          - unique:
+              config:
+                where: >-
+                  batch_id = '{{ var("batch_id") }}'
+                  and pipeline_run_id = '{{ var("candidate_run_id") }}'
       - name: dq_status
         data_tests:
           - not_null
