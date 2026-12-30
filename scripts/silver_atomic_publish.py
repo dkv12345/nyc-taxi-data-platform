@@ -42,6 +42,14 @@ def varchar_type(type_name: str) -> bool:
     )
 
 
+def varchar_capacity(type_name: str) -> int | None:
+    """Return the declared varchar limit, or None for an unbounded string."""
+    match = re.fullmatch(r"(?:string|varchar)(?:\((\d+)\))?", type_name.strip().lower())
+    if match is None:
+        raise ValueError(f"Not a varchar/string type: {type_name}")
+    return int(match.group(1)) if match.group(1) else None
+
+
 def array_type(type_name: str) -> bool:
     return type_name.strip().lower().startswith("array<") and type_name.strip().endswith(">")
 
@@ -83,6 +91,12 @@ def merged_type(left: str, right: str) -> str | None:
 
 
 def can_cast_to_widened_type(source_type: str, target_type: str) -> bool:
+    if varchar_type(source_type) and varchar_type(target_type):
+        source_capacity = varchar_capacity(source_type)
+        target_capacity = varchar_capacity(target_type)
+        return target_capacity is None or (
+            source_capacity is not None and source_capacity <= target_capacity
+        )
     merged = merged_type(source_type, target_type)
     return merged is not None and merged.lower() == target_type.strip().lower()
 
